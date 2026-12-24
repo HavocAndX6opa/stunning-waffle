@@ -115,6 +115,7 @@ jobs:
           for f in $(cd ../rd && sudo find . -type f -name 'fstab*' -exec grep -l first_stage_mount {} +); do
             f=${f#./}
             sudo cp "../rd/$f" fstab.tmp
+            sudo chown "$(id -u)" fstab.tmp  # copy is root-only; magiskboot runs as us
             sudo python3 ../patch_fstab.py fstab.tmp
             ../magiskboot cpio ramdisk.cpio "add 0640 $f fstab.tmp"
             found=1
