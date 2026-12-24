@@ -110,15 +110,16 @@ jobs:
           cd boot
           ../magiskboot unpack ../boot.img
           (cd ../rd && sudo cpio -idm --quiet < ../boot/ramdisk.cpio)
+          sudo find ../rd
           found=0
-          for f in $(cd ../rd && sudo grep -rl first_stage_mount . ); do
+          for f in $(cd ../rd && sudo find . -type f -name 'fstab*' -exec grep -l first_stage_mount {} +); do
             f=${f#./}
             sudo cp "../rd/$f" fstab.tmp
             sudo python3 ../patch_fstab.py fstab.tmp
             ../magiskboot cpio ramdisk.cpio "add 0640 $f fstab.tmp"
             found=1
           done
-          if [ $found = 0 ]; then echo "No first-stage fstab in boot ramdisk:"; sudo find ../rd; exit 1; fi
+          if [ $found = 0 ]; then echo "No first-stage fstab in boot ramdisk (file list is above)"; exit 1; fi
           ../magiskboot repack ../boot.img ../boot-oos.img
 
       - name: Build super
