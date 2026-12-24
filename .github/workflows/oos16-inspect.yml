@@ -1,4 +1,4 @@
-name: OOS16 port - 1 inspect
+name: OOS16 port - 2 build (test image)
 on:
   workflow_dispatch:
     inputs:
@@ -7,115 +7,151 @@ on:
         required: true
         default: https://download.lineage.microg.org/gauguin/lineage-23.2-20260910-microG-gauguin.zip
       donor_url:
-        description: OnePlus 10 Pro OxygenOS 16 full OTA (direct link, or the word release)
+        description: OnePlus 10 Pro OxygenOS 16 full OTA (direct link)
         required: true
         default: https://huggingface.co/datasets/jujutser/OOS16/resolve/main/donor.zip
 
 jobs:
-  inspect:
+  build:
     runs-on: ubuntu-24.04
     steps:
-      - name: Free disk space
-        run: |
-          exec > >(tee -a build.log) 2>&1
-          set -euxo pipefail
-          df -h .
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h .
-
       - name: Tools
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           exec > >(tee -a build.log) 2>&1
           set -euxo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           sudo apt-get update
-          sudo apt-get install -y erofs-utils e2fsprogs brotli unzip
+          sudo apt-get install -y erofs-utils e2fsprogs brotli unzip cpio
           gh release download -R ssut/payload-dumper-go -p '*linux_amd64.tar.gz' -O pd.tgz
           tar xzf pd.tgz payload-dumper-go
           curl -fsSLO https://raw.githubusercontent.com/xpirt/sdat2img/0eec6c264645ad610169b3c807175c437e1f3aa4/sdat2img.py
+          for t in lpmake magiskboot; do
+            curl -fsSLO https://raw.githubusercontent.com/toraidl/coloros_port/e17439e62f2a700cfeba908d9222251c2aa80c43/bin/Linux/x86_64/$t
+            chmod +x $t
+          done
 
-      - name: Download and unpack images
+      - name: Download and unpack
         env:
           BASE_URL: ${{ inputs.base_url }}
           DONOR_URL: ${{ inputs.donor_url }}
-          GH_TOKEN: ${{ github.token }}
         run: |
           exec > >(tee -a build.log) 2>&1
           set -euxo pipefail
-          for side in base donor; do
-            url=$BASE_URL; [ $side = donor ] && url=$DONOR_URL
-            mkdir -p $side
-            if [ "$url" = release ]; then
-              # zip split into parts and attached to the release tagged "donor"
-              gh release download donor -R "$GITHUB_REPOSITORY" -p 'donor.zip.*' -D parts
-              cat parts/donor.zip.* > rom.zip
-              rm -rf parts
-            else
-              # resume after dropped connections; curl's own --retry skips that error
-              ok=
-              for try in $(seq 30); do
-                if curl -fL -C - -o rom.zip "$url"; then ok=1; break; fi
-                sleep 5
-              done
-              [ -n "$ok" ] || { echo "Download of $side failed (link expired? get a fresh one)"; exit 1; }
-            fi
-            unzip -l rom.zip > list.txt
-            if grep -q ' payload.bin$' list.txt; then
-              unzip -q rom.zip payload.bin
-              ./payload-dumper-go -o $side payload.bin
-              rm payload.bin
-            else
-              unzip -q rom.zip -d raw
-              for br in raw/*.new.dat.br; do
-                p=$(basename "$br" .new.dat.br)
-                brotli -d "$br" -o raw/$p.new.dat
-                python3 sdat2img.py raw/$p.transfer.list raw/$p.new.dat $side/$p.img >/dev/null
-                rm "$br" raw/$p.new.dat
-              done
-              mv raw/*.img $side/ 2>/dev/null || true
-              rm -rf raw
-            fi
-            rm rom.zip
-            df -h .
-          done
-
-      - name: Report
-        run: |
-          exec > >(tee -a build.log) 2>&1
-          set -euxo pipefail
-          mkdir -p report
-          for side in base donor; do
-            echo "== $side: partition sizes in bytes ==" >> report/sizes.txt
-            stat -c '%s %n' $side/*.img >> report/sizes.txt
-            for p in system system_ext product vendor odm my_product my_manifest my_stock my_region my_carrier my_heytap my_engineering my_bigball; do
-              img=$side/$p.img
-              [ -f $img ] || continue
-              out=x/$side/$p
-              mkdir -p $out
-              if ! fsck.erofs --extract=$out $img >/dev/null; then
-                sudo debugfs -R "rdump / $out" $img >/dev/null
-              fi
-              sudo chown -R $USER $out
-              if [ -z "$(ls -A $out)" ]; then echo "FAILED to extract $side/$p" | tee -a report/sizes.txt; fi
-              find $out -type f \( -name build.prop -o -name 'fstab*' -o -path '*/vintf/*.xml' \) |
-                while read -r f; do cp "$f" "report/$side-$(echo "${f#x/$side/}" | tr / _)"; done
-              rm -rf $out
+          fetch() {
+            for try in $(seq 30); do
+              curl -fL -C - -o "$2" "$1" && return 0
+              sleep 5
             done
+            echo "Download failed: $1"; return 1
+          }
+          mkdir -p img raw
+          fetch "$BASE_URL" base.zip
+          unzip -q base.zip -d raw
+          for p in vendor odm; do
+            brotli -d raw/$p.new.dat.br -o raw/$p.new.dat
+            python3 sdat2img.py raw/$p.transfer.list raw/$p.new.dat img/$p.img >/dev/null
           done
-          echo "== totals ==" >> report/sizes.txt
-          for side in base donor; do
-            echo "$side $(stat -c %s $side/{system,system_ext,product,vendor,odm,my_*}.img 2>/dev/null | paste -sd+ | bc)" >> report/sizes.txt
+          cp raw/boot.img raw/vbmeta.img .
+          rm -rf raw base.zip
+          fetch "$DONOR_URL" donor.zip
+          unzip -q donor.zip payload.bin
+          rm donor.zip
+          ./payload-dumper-go -o img -p system,system_ext,product,my_product,my_stock,my_manifest,my_region,my_carrier,my_heytap,my_engineering,my_bigball payload.bin
+          rm payload.bin
+          ls -l img
+          for f in img/system.img img/my_stock.img; do dump.erofs -s $f; done
+
+      - name: Patch fstabs
+        run: |
+          exec > >(tee -a build.log) 2>&1
+          set -euxo pipefail
+          cat > patch_fstab.py <<'PY'
+          import sys
+          MY = "my_product my_stock my_manifest my_region my_carrier my_heytap my_engineering my_bigball".split()
+          def patch(text):
+              out = []
+              for line in text.splitlines():
+                  f = line.split()
+                  if len(f) >= 5 and not f[0].startswith("#") and "logical" in f[4].split(","):
+                      # no AVB: the donor images are not signed for this vbmeta
+                      f[4] = ",".join(x for x in f[4].split(",") if not x.startswith("avb"))
+                      if f[1] in ("/system", "/system_ext", "/product"):
+                          f[2], f[3] = "erofs", "ro"
+                      if f[1][1:] in MY:
+                          continue
+                      line = " ".join(f)
+                  out.append(line)
+              out += [f"{p} /{p} erofs ro wait,logical,first_stage_mount" for p in MY]
+              return "\n".join(out) + "\n"
+          for path in sys.argv[1:]:
+              s = open(path).read()
+              assert "logical" in s, path + " has no logical partitions"
+              new = patch(s)
+              assert patch(new) == new
+              open(path, "w").write(new)  # same inode, so SELinux labels survive
+              print("patched", path, new, sep="\n")
+          PY
+
+          # vendor (ext4): give it room and make it writable, then edit in place
+          truncate -s +64M img/vendor.img
+          e2fsck -fy img/vendor.img || [ $? -le 1 ]
+          resize2fs img/vendor.img
+          e2fsck -fy -E unshare_blocks img/vendor.img || [ $? -le 1 ]
+          mkdir -p mnt
+          sudo mount -o loop,rw img/vendor.img mnt
+          sudo python3 patch_fstab.py mnt/etc/fstab.default
+          sudo umount mnt
+          e2fsck -fy img/vendor.img || [ $? -le 1 ]
+
+          # first-stage fstab lives in the boot ramdisk
+          mkdir boot rd
+          cd boot
+          ../magiskboot unpack ../boot.img
+          (cd ../rd && sudo cpio -idm --quiet < ../boot/ramdisk.cpio)
+          found=0
+          for f in $(cd ../rd && sudo grep -rl first_stage_mount . ); do
+            f=${f#./}
+            sudo cp "../rd/$f" fstab.tmp
+            sudo python3 ../patch_fstab.py fstab.tmp
+            ../magiskboot cpio ramdisk.cpio "add 0640 $f fstab.tmp"
+            found=1
           done
-          cat report/sizes.txt
+          if [ $found = 0 ]; then echo "No first-stage fstab in boot ramdisk:"; sudo find ../rd; exit 1; fi
+          ../magiskboot repack ../boot.img ../boot-oos.img
+
+      - name: Build super
+        run: |
+          exec > >(tee -a build.log) 2>&1
+          set -euxo pipefail
+          GROUP=9122611200
+          args=()
+          total=0
+          for f in img/*.img; do
+            p=$(basename $f .img)
+            size=$(stat -c %s $f)
+            total=$((total + size))
+            args+=(--partition "$p:readonly:$size:qti_dynamic_partitions" --image "$p=$f")
+          done
+          echo "total $total of $GROUP"
+          [ $total -le $GROUP ]
+          mkdir out
+          ./lpmake --metadata-size 65536 --metadata-slots 2 --super-name super \
+            --device super:9126805504 --group qti_dynamic_partitions:$GROUP \
+            "${args[@]}" --sparse --output out/super.img
+          cp boot-oos.img out/boot.img
+          cp vbmeta.img out/
+          ls -l out
 
       - uses: actions/upload-artifact@v4
         with:
-          name: oos16-report
-          path: report/
+          name: oos16-images
+          path: out/
+          retention-days: 1
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: oos16-log
+          name: oos16-build-log
           path: build.log
