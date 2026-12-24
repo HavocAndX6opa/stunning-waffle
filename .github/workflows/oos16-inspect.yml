@@ -44,8 +44,15 @@ jobs:
           for side in base donor; do
             url=$BASE_URL; [ $side = donor ] && url=$DONOR_URL
             mkdir -p $side
-            curl -fL --retry 3 -o rom.zip "$url"
-            if unzip -l rom.zip | grep -q ' payload.bin$'; then
+            # resume after dropped connections; curl's own --retry skips that error
+            ok=
+            for try in $(seq 30); do
+              if curl -fL -C - -o rom.zip "$url"; then ok=1; break; fi
+              sleep 5
+            done
+            [ -n "$ok" ] || { echo "Download of $side failed (link expired? get a fresh one)"; exit 1; }
+            unzip -l rom.zip > list.txt
+            if grep -q ' payload.bin$' list.txt; then
               unzip -q rom.zip payload.bin
               ./payload-dumper-go -o $side payload.bin
               rm payload.bin
@@ -54,7 +61,7 @@ jobs:
               for br in raw/*.new.dat.br; do
                 p=$(basename "$br" .new.dat.br)
                 brotli -d "$br" -o raw/$p.new.dat
-                python3 sdat2img.py raw/$p.transfer.list raw/$p.new.dat $side/$p.img
+                python3 sdat2img.py raw/$p.transfer.list raw/$p.new.dat $side/$p.img >/dev/null
                 rm "$br" raw/$p.new.dat
               done
               mv raw/*.img $side/ 2>/dev/null || true
