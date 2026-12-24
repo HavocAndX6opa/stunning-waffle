@@ -6,9 +6,10 @@ on:
         description: LineageOS 23.2 gauguin zip (direct link)
         required: true
         default: https://download.lineage.microg.org/gauguin/lineage-23.2-20260910-microG-gauguin.zip
-      donor_url: https://huggingface.co/datasets/jujutser/OOS16/resolve/main/donor.zip
+      donor_url:
         description: OnePlus 10 Pro OxygenOS 16 full OTA (direct link, or the word release)
         required: true
+        default: https://huggingface.co/datasets/jujutser/OOS16/resolve/main/donor.zip
 
 jobs:
   inspect:
