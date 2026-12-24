@@ -6,8 +6,8 @@ on:
         description: LineageOS 23.2 gauguin zip (direct link)
         required: true
         default: https://download.lineage.microg.org/gauguin/lineage-23.2-20260910-microG-gauguin.zip
-      donor_url:
-        description: OnePlus 10 Pro OxygenOS 16 full OTA (fresh direct link)
+      donor_url: https://huggingface.co/datasets/jujutser/OOS16/resolve/main/donor.zip
+        description: OnePlus 10 Pro OxygenOS 16 full OTA (direct link, or the word release)
         required: true
 
 jobs:
@@ -38,19 +38,27 @@ jobs:
         env:
           BASE_URL: ${{ inputs.base_url }}
           DONOR_URL: ${{ inputs.donor_url }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           exec > >(tee -a build.log) 2>&1
           set -euxo pipefail
           for side in base donor; do
             url=$BASE_URL; [ $side = donor ] && url=$DONOR_URL
             mkdir -p $side
-            # resume after dropped connections; curl's own --retry skips that error
-            ok=
-            for try in $(seq 30); do
-              if curl -fL -C - -o rom.zip "$url"; then ok=1; break; fi
-              sleep 5
-            done
-            [ -n "$ok" ] || { echo "Download of $side failed (link expired? get a fresh one)"; exit 1; }
+            if [ "$url" = release ]; then
+              # zip split into parts and attached to the release tagged "donor"
+              gh release download donor -R "$GITHUB_REPOSITORY" -p 'donor.zip.*' -D parts
+              cat parts/donor.zip.* > rom.zip
+              rm -rf parts
+            else
+              # resume after dropped connections; curl's own --retry skips that error
+              ok=
+              for try in $(seq 30); do
+                if curl -fL -C - -o rom.zip "$url"; then ok=1; break; fi
+                sleep 5
+              done
+              [ -n "$ok" ] || { echo "Download of $side failed (link expired? get a fresh one)"; exit 1; }
+            fi
             unzip -l rom.zip > list.txt
             if grep -q ' payload.bin$' list.txt; then
               unzip -q rom.zip payload.bin
