@@ -148,6 +148,9 @@ jobs:
           (typepermissive oos_logger)
           (allow init oos_logger (process (transition dyntransition noatsecure siginh rlimitinh)))
           (allow init vendor_shell_exec (file (read open getattr map execute)))
+          ; OxygenOS labels sda2 as its own partition type, which blocks Qualcomm's key daemon
+          (allow tee oppo_block_device (blk_file (ioctl read write getattr lock append open)))
+          (typepermissive tee)
           CIL
 
           # make the vendor SELinux policy compile against the OxygenOS platform policy
