@@ -81,6 +81,9 @@ jobs:
               out = []
               for line in text.splitlines():
                   f = line.split()
+                  if len(f) >= 5 and f[1] == "/data" and not f[0].startswith("#"):
+                      # this keymaster can't export wrapped keys for OxygenOS, so use normal keys
+                      line = line.replace("+wrappedkey_v0", "").replace(":wrappedkey_v0", "")
                   if len(f) >= 5 and not f[0].startswith("#") and "logical" in f[4].split(","):
                       # no AVB: the donor images are not signed for this vbmeta
                       f[4] = ",".join(x for x in f[4].split(",") if not x.startswith("avb"))
