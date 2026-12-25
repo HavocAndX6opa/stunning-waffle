@@ -23,7 +23,7 @@ jobs:
           set -euxo pipefail
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           sudo apt-get update
-          sudo apt-get install -y erofs-utils e2fsprogs brotli unzip cpio flex
+          sudo apt-get install -y erofs-utils e2fsprogs brotli unzip cpio flex attr
           gh release download -R ssut/payload-dumper-go -p '*linux_amd64.tar.gz' -O pd.tgz
           tar xzf pd.tgz payload-dumper-go
           curl -fsSLO https://raw.githubusercontent.com/xpirt/sdat2img/0eec6c264645ad610169b3c807175c437e1f3aa4/sdat2img.py
@@ -109,6 +109,47 @@ jobs:
           mkdir -p mnt
           sudo mount -o loop,rw img/vendor.img mnt
           sudo python3 patch_fstab.py mnt/etc/fstab.default
+          # debug logger: saves boot logs to the cache partition so a hang can be read
+          sudo tee mnt/bin/ooslog.sh >/dev/null <<'SH'
+          d=/mnt/ooslog
+          mkdir -p $d
+          i=0
+          while [ $i -lt 200 ]; do
+            grep -q " $d " /proc/mounts || mount -t ext4 /dev/block/bootdevice/by-name/cache $d
+            if grep -q " $d " /proc/mounts; then
+              mkdir -p $d/ooslog
+              dmesg > $d/ooslog/dmesg.txt
+              /system/bin/logcat -d -b all > $d/ooslog/logcat.txt 2>&1
+              getprop > $d/ooslog/props.txt
+              sync
+            fi
+            sleep 3
+            i=$((i+1))
+          done
+          SH
+          sudo tee mnt/etc/init/ooslog.rc >/dev/null <<'RC'
+          service ooslog /vendor/bin/sh /vendor/bin/ooslog.sh
+              user root
+              group root system log
+              seclabel u:r:oos_logger:s0
+              oneshot
+              disabled
+
+          on init
+              start ooslog
+          RC
+          sudo chmod 755 mnt/bin/ooslog.sh
+          sudo chmod 644 mnt/etc/init/ooslog.rc
+          sudo setfattr -n security.selinux -v u:object_r:vendor_file:s0 mnt/bin/ooslog.sh
+          sudo setfattr -n security.selinux -v u:object_r:vendor_configs_file:s0 mnt/etc/init/ooslog.rc
+          sudo tee -a mnt/etc/selinux/vendor_sepolicy.cil >/dev/null <<'CIL'
+          (type oos_logger)
+          (roletype r oos_logger)
+          (typepermissive oos_logger)
+          (allow init oos_logger (process (transition dyntransition noatsecure siginh rlimitinh)))
+          (allow init vendor_shell_exec (file (read open getattr map execute)))
+          CIL
+
           # make the vendor SELinux policy compile against the OxygenOS platform policy
           cat > fix_sepolicy.py <<'PY'
           # Drop vendor rules the donor platform policy does not know, until it compiles.
