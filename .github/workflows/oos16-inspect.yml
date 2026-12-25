@@ -1,4 +1,4 @@
-name: OOS16 port - 3 sepolicy check
+name: OOS16 port - 2 build (test image)
 on:
   workflow_dispatch:
     inputs:
@@ -12,68 +12,200 @@ on:
         default: https://huggingface.co/datasets/jujutser/OOS16/resolve/main/donor.zip
 
 jobs:
-  check:
+  build:
     runs-on: ubuntu-24.04
     steps:
-      - name: Extract SELinux policy and compile it
+      - name: Tools
         env:
           GH_TOKEN: ${{ github.token }}
+        run: |
+          exec > >(tee -a build.log) 2>&1
+          set -euxo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get update
+          sudo apt-get install -y erofs-utils e2fsprogs brotli unzip cpio flex
+          gh release download -R ssut/payload-dumper-go -p '*linux_amd64.tar.gz' -O pd.tgz
+          tar xzf pd.tgz payload-dumper-go
+          curl -fsSLO https://raw.githubusercontent.com/xpirt/sdat2img/0eec6c264645ad610169b3c807175c437e1f3aa4/sdat2img.py
+          for t in lpmake magiskboot; do
+            curl -fsSLO https://raw.githubusercontent.com/toraidl/coloros_port/e17439e62f2a700cfeba908d9222251c2aa80c43/bin/Linux/x86_64/$t
+            chmod +x $t
+          done
+
+          # Android 16 policy needs a newer SELinux compiler than Ubuntu ships
+          git init -q se
+          git -C se fetch -q --depth 1 https://github.com/SELinuxProject/selinux f7a94d7695754094712d81d725965466cd06e575
+          git -C se checkout -q FETCH_HEAD
+          make -C se/libsepol -j4 >/dev/null
+          cc -O2 -Ise/libsepol/include -Ise/libsepol/cil/include se/secilc/secilc.c se/libsepol/src/libsepol.a -o sc
+
+      - name: Download and unpack
+        env:
           BASE_URL: ${{ inputs.base_url }}
           DONOR_URL: ${{ inputs.donor_url }}
         run: |
           exec > >(tee -a build.log) 2>&1
           set -euxo pipefail
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
-          sudo apt-get update
-          sudo apt-get install -y erofs-utils e2fsprogs brotli unzip secilc
-          gh release download -R ssut/payload-dumper-go -p '*linux_amd64.tar.gz' -O pd.tgz
-          tar xzf pd.tgz payload-dumper-go
-          curl -fsSLO https://raw.githubusercontent.com/xpirt/sdat2img/0eec6c264645ad610169b3c807175c437e1f3aa4/sdat2img.py
           fetch() {
             for try in $(seq 30); do
               curl -fL -C - -o "$2" "$1" && return 0
               sleep 5
             done
-            return 1
+            echo "Download failed: $1"; return 1
           }
-          mkdir -p img raw x sepolicy
+          mkdir -p img raw
           fetch "$BASE_URL" base.zip
           unzip -q base.zip -d raw
           for p in vendor odm; do
             brotli -d raw/$p.new.dat.br -o raw/$p.new.dat
             python3 sdat2img.py raw/$p.transfer.list raw/$p.new.dat img/$p.img >/dev/null
           done
+          cp raw/boot.img raw/vbmeta.img .
           rm -rf raw base.zip
           fetch "$DONOR_URL" donor.zip
           unzip -q donor.zip payload.bin
           rm donor.zip
-          ./payload-dumper-go -o img -p system,system_ext,product payload.bin
+          ./payload-dumper-go -o img -p system,system_ext,product,my_product,my_stock,my_manifest,my_region,my_carrier,my_heytap,my_engineering,my_bigball payload.bin
           rm payload.bin
-          for p in vendor odm; do mkdir x/$p; sudo debugfs -R "rdump / x/$p" img/$p.img; done
-          for p in system system_ext product; do fsck.erofs --extract=x/$p img/$p.img >/dev/null; done
-          sudo chown -R $USER x
+          ls -l img
+          for f in img/system.img img/my_stock.img; do dump.erofs -s $f; done
 
-          S=x/system/system/etc/selinux X=x/system_ext/etc/selinux P=x/product/etc/selinux
-          V=x/vendor/etc/selinux O=x/odm/etc/selinux
-          for d in S X P V O; do
-            [ -d "${!d}" ] && cp -r "${!d}" sepolicy/$d || echo "no ${!d}"
-          done
+      - name: Patch fstabs
+        run: |
+          exec > >(tee -a build.log) 2>&1
+          set -euxo pipefail
+          cat > patch_fstab.py <<'PY'
+          import sys
+          MY = "my_product my_stock my_manifest my_region my_carrier my_heytap my_engineering my_bigball".split()
+          def patch(text):
+              out = []
+              for line in text.splitlines():
+                  f = line.split()
+                  if len(f) >= 5 and not f[0].startswith("#") and "logical" in f[4].split(","):
+                      # no AVB: the donor images are not signed for this vbmeta
+                      f[4] = ",".join(x for x in f[4].split(",") if not x.startswith("avb"))
+                      if f[1] in ("/system", "/system_ext", "/product"):
+                          f[2], f[3] = "erofs", "ro"
+                      if f[1][1:] in MY:
+                          continue
+                      line = " ".join(f)
+                  out.append(line)
+              out += [f"{p} /{p} erofs ro wait,logical,first_stage_mount" for p in MY]
+              return "\n".join(out) + "\n"
+          for path in sys.argv[1:]:
+              s = open(path).read()
+              assert "logical" in s, path + " has no logical partitions"
+              new = patch(s)
+              assert patch(new) == new
+              open(path, "w").write(new)  # same inode, so SELinux labels survive
+              print("patched", path, new, sep="\n")
+          PY
+
+          # vendor (ext4): give it room and make it writable, then edit in place
+          truncate -s +64M img/vendor.img
+          e2fsck -fy img/vendor.img || [ $? -le 1 ]
+          resize2fs img/vendor.img
+          e2fsck -fy -E unshare_blocks img/vendor.img || [ $? -le 1 ]
+          mkdir -p mnt
+          sudo mount -o loop,rw img/vendor.img mnt
+          sudo python3 patch_fstab.py mnt/etc/fstab.default
+          # make the vendor SELinux policy compile against the OxygenOS platform policy
+          cat > fix_sepolicy.py <<'PY'
+          # Drop vendor rules the donor platform policy does not know, until it compiles.
+          # usage: fix_sepolicy.py SECILC vendor_sepolicy.cil -- secilc args...
+          import re, subprocess, sys
+          secilc, vendor, args = sys.argv[1], sys.argv[2], sys.argv[4:]
+          lines = open(vendor).read().split("\n")
+          # netlink xperm rules depend on the "nlmsg" permission, which the donor lacks
+          lines = ["" if re.match(r"\((allowx|auditallowx|dontauditx) .*\(nlmsg ", l) else l for l in lines]
+          for attempt in range(300):
+              with open(vendor, "w") as f:  # same inode, so SELinux labels survive
+                  f.write("\n".join(lines))
+              r = subprocess.run([secilc, *args], capture_output=True, text=True)
+              if r.returncode == 0:
+                  print("policy compiles after", attempt, "fixes"); sys.exit(0)
+              perm = re.search(r"Failed to resolve permission (\S+)", r.stderr)
+              at = re.search(r" at \S*%s:(\d+)" % re.escape(vendor.split("/")[-1]), r.stderr)
+              if not at:
+                  sys.exit("cannot fix automatically:\n" + r.stderr)
+              n = int(at.group(1)) - 1
+              old = lines[n]
+              new = ""
+              if perm and old.startswith(("(allow ", "(dontaudit ", "(auditallow ")):
+                  new = re.sub(r"(?<=[( ])%s(?=[ )])" % re.escape(perm.group(1)), "", old)
+                  new = re.sub(r"  +", " ", new).replace("( ", "(").replace(" )", ")")
+                  if "())" in new:
+                      new = ""
+              print("line", n + 1, ":", old, "->", new or "(removed)")
+              print("   ", r.stderr.splitlines()[0])
+              lines[n] = new
+          sys.exit("too many errors")
+          PY
+          for p in system system_ext product; do fsck.erofs --extract=x_$p img/$p.img >/dev/null; sudo chown -R $(id -u) x_$p; done
+          sudo debugfs -R "rdump /etc/selinux ." img/odm.img; sudo mv selinux odm_selinux || mkdir odm_selinux
+          S=x_system/system/etc/selinux X=x_system_ext/etc/selinux P=x_product/etc/selinux V=mnt/etc/selinux
           ver=$(cat $V/plat_sepolicy_vers.txt)
           cils=()
-          for f in $S/mapping/$ver.cil $S/mapping/$ver.compat.cil \
+          for c in $S/mapping/$ver.cil $S/mapping/$ver.compat.cil \
                    $X/system_ext_sepolicy.cil $X/mapping/$ver.cil $X/mapping/$ver.compat.cil \
                    $P/product_sepolicy.cil $P/mapping/$ver.cil \
-                   $V/plat_pub_versioned.cil $V/vendor_sepolicy.cil $O/odm_sepolicy.cil; do
-            if [ -f $f ]; then cils+=($f); else echo "not present: $f"; fi
+                   $V/plat_pub_versioned.cil $V/vendor_sepolicy.cil odm_selinux/odm_sepolicy.cil; do
+            if [ -f $c ]; then cils+=($c); fi
           done
-          # same flags Android's init uses
-          secilc $S/plat_sepolicy.cil -m -M true -G -N -c 30 "${cils[@]}" -o policy.bin -f /dev/null &&
-            echo "RESULT: policy compiles" || echo "RESULT: policy FAILS to compile"
+          sudo python3 fix_sepolicy.py ./sc $V/vendor_sepolicy.cil -- $S/plat_sepolicy.cil -m -M true -G -N -c 30 "${cils[@]}" -o policy.bin -f /dev/null
+          sudo rm -rf x_system x_system_ext x_product odm_selinux
+          sudo umount mnt
+          e2fsck -fy img/vendor.img || [ $? -le 1 ]
+
+          # first-stage fstab lives in the boot ramdisk
+          mkdir boot rd
+          cd boot
+          ../magiskboot unpack ../boot.img
+          (cd ../rd && sudo cpio -idm --quiet < ../boot/ramdisk.cpio)
+          sudo find ../rd
+          found=0
+          for f in $(cd ../rd && sudo find . -type f -name 'fstab*' -exec grep -l first_stage_mount {} +); do
+            f=${f#./}
+            sudo cp "../rd/$f" fstab.tmp
+            sudo chown "$(id -u)" fstab.tmp  # copy is root-only; magiskboot runs as us
+            sudo python3 ../patch_fstab.py fstab.tmp
+            ../magiskboot cpio ramdisk.cpio "add 0640 $f fstab.tmp"
+            found=1
+          done
+          if [ $found = 0 ]; then echo "No first-stage fstab in boot ramdisk (file list is above)"; exit 1; fi
+          ../magiskboot repack ../boot.img ../boot-oos.img
+
+      - name: Build super
+        run: |
+          exec > >(tee -a build.log) 2>&1
+          set -euxo pipefail
+          GROUP=9122611200
+          args=()
+          total=0
+          for f in img/*.img; do
+            p=$(basename $f .img)
+            size=$(stat -c %s $f)
+            total=$((total + size))
+            args+=(--partition "$p:readonly:$size:qti_dynamic_partitions" --image "$p=$f")
+          done
+          echo "total $total of $GROUP"
+          [ $total -le $GROUP ]
+          mkdir out
+          ./lpmake --metadata-size 65536 --metadata-slots 2 --super-name super \
+            --device super:9126805504 --group qti_dynamic_partitions:$GROUP \
+            "${args[@]}" --sparse --output out/super.img
+          cp boot-oos.img out/boot.img
+          cp vbmeta.img out/
+          ls -l out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oos16-images
+          path: out/
+          retention-days: 1
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: oos16-sepolicy
-          path: |
-            build.log
-            sepolicy/
+          name: oos16-build-log
+          path: build.log
