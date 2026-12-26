@@ -10,6 +10,10 @@ on:
         description: OnePlus 10 Pro OxygenOS 16 full OTA (direct link)
         required: true
         default: https://huggingface.co/datasets/jujutser/OOS16/resolve/main/donor.zip
+      no_encryption:
+        description: Turn off /data encryption (only if it still reboots to recovery)
+        type: boolean
+        default: false
 
 jobs:
   build:
@@ -75,7 +79,8 @@ jobs:
           exec > >(tee -a build.log) 2>&1
           set -euxo pipefail
           cat > patch_fstab.py <<'PY'
-          import sys
+          import os, sys
+          NOENC = os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "noenc"))
           MY = "my_product my_stock my_manifest my_region my_carrier my_heytap my_engineering my_bigball".split()
           def patch(text):
               out = []
@@ -84,6 +89,9 @@ jobs:
                   if len(f) >= 5 and f[1] == "/data" and not f[0].startswith("#"):
                       # this keymaster can't export wrapped keys for OxygenOS, so use normal keys
                       line = line.replace("+wrappedkey_v0", "").replace(":wrappedkey_v0", "")
+                      if NOENC:
+                          line = ",".join(x for x in line.split(",") if not x.startswith(
+                              ("fileencryption=", "metadata_encryption=", "keydirectory=")))
                   if len(f) >= 5 and not f[0].startswith("#") and "logical" in f[4].split(","):
                       # no AVB: the donor images are not signed for this vbmeta
                       f[4] = ",".join(x for x in f[4].split(",") if not x.startswith("avb"))
@@ -104,6 +112,8 @@ jobs:
               print("patched", path, new, sep="\n")
           PY
 
+          if [ "${{ inputs.no_encryption }}" = true ]; then touch noenc; fi
+
           # vendor (ext4): give it room and make it writable, then edit in place
           truncate -s +64M img/vendor.img
           e2fsck -fy img/vendor.img || [ $? -le 1 ]
@@ -117,16 +127,23 @@ jobs:
           d=/mnt/ooslog
           mkdir -p $d
           i=0
-          while [ $i -lt 200 ]; do
+          started=
+          while [ $i -lt 600 ]; do
             grep -q " $d " /proc/mounts || mount -t ext4 /dev/block/bootdevice/by-name/cache $d
             if grep -q " $d " /proc/mounts; then
+              if [ -z "$started" ]; then
+                # keep the last boot's logs
+                rm -rf $d/ooslog.old
+                mv $d/ooslog $d/ooslog.old
+                started=1
+              fi
               mkdir -p $d/ooslog
               dmesg > $d/ooslog/dmesg.txt
               /system/bin/logcat -d -b all > $d/ooslog/logcat.txt 2>&1
               getprop > $d/ooslog/props.txt
               sync
             fi
-            sleep 3
+            sleep 1
             i=$((i+1))
           done
           SH
@@ -221,6 +238,22 @@ jobs:
           done
           if [ $found = 0 ]; then echo "No first-stage fstab in boot ramdisk (file list is above)"; exit 1; fi
           ../magiskboot repack ../boot.img ../boot-oos.img
+
+      - name: Set first_api_level to 29
+        run: |
+          exec > >(tee -a build.log) 2>&1
+          set -euxo pipefail
+          # mount and copy so SELinux labels are kept when the image is rebuilt
+          mkdir mm mm_copy
+          sudo mount -t erofs -o loop,ro img/my_manifest.img mm
+          sudo cp -a mm/. mm_copy/
+          sudo umount mm
+          sudo grep -q '^ro.product.first_api_level=31' mm_copy/build.prop
+          sudo sed -i 's/^ro.product.first_api_level=31/ro.product.first_api_level=29/' mm_copy/build.prop
+          sudo mkfs.erofs -zlz4hc new_manifest.img mm_copy
+          sudo chown $(id -u) new_manifest.img
+          mv new_manifest.img img/my_manifest.img
+          fsck.erofs img/my_manifest.img
 
       - name: Build super
         run: |
