@@ -184,7 +184,8 @@ jobs:
           fi
           unzip -p $a apex_payload.img > apex/payload.img
           sudo mount -o loop,ro apex/payload.img pm
-          cp pm/bin/netbpfload netbpfload
+          sudo cp pm/bin/netbpfload netbpfload
+          sudo chown $(id -u) netbpfload
           sudo umount pm
           sudo umount sm
           python3 - <<'PATCH'
