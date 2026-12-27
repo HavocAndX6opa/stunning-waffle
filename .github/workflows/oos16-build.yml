@@ -185,6 +185,9 @@ jobs:
           unzip -p $a apex_payload.img > apex/payload.img
           sudo mount -o loop,ro apex/payload.img pm
           sudo cp pm/bin/netbpfload netbpfload
+          sudo cp pm/lib64/libnetd_updatable.so libnetd_updatable.so
+          sudo chown $(id -u) libnetd_updatable.so
+          lib_label=$(sudo getfattr --only-values -n security.selinux pm/lib64/libnetd_updatable.so | tr -d '\0')
           sudo chown $(id -u) netbpfload
           sudo umount pm
           sudo umount sm
@@ -209,6 +212,27 @@ jobs:
           sudo tee -a mnt/etc/selinux/vendor_sepolicy.cil >/dev/null <<'CIL'
           (allow init bpfloader_exec (file (getattr mounton)))
           CIL
+
+          # netd's library has the same "needs kernel 5.4" check: patch a copy the same way
+          python3 - <<'LIBPATCH'
+          import hashlib
+          d = bytearray(open("libnetd_updatable.so", "rb").read())
+          assert hashlib.sha256(d).hexdigest() == "210eeed0818673063e17a9c55e0cf90cb8a75761989c172df90f02be4886f94a", "different OxygenOS version: libnetd_updatable.so changed"
+          assert d[0x4bb0:0x4bb4] == bytes.fromhex("e9430054")  # b.ls: fail if kernel < 5.4
+          d[0x4bb0:0x4bb4] = bytes.fromhex("1f2003d5")          # nop
+          open("libnetd_updatable.so", "wb").write(d)
+          LIBPATCH
+          sudo cp libnetd_updatable.so mnt/lib64/libnetd_updatable_oos.so
+          sudo chmod 644 mnt/lib64/libnetd_updatable_oos.so
+          sudo setfattr -n security.selinux -v "$lib_label" mnt/lib64/libnetd_updatable_oos.so
+          sudo tee mnt/etc/init/oos_netd.rc >/dev/null <<'RC'
+          on post-fs-data
+              mount none /vendor/lib64/libnetd_updatable_oos.so /apex/com.android.tethering/lib64/libnetd_updatable.so bind
+          RC
+          sudo chmod 644 mnt/etc/init/oos_netd.rc
+          sudo setfattr -n security.selinux -v u:object_r:vendor_configs_file:s0 mnt/etc/init/oos_netd.rc
+          lib_type=$(echo "$lib_label" | cut -d: -f3)
+          echo "(allow init $lib_type (file (getattr mounton)))" | sudo tee -a mnt/etc/selinux/vendor_sepolicy.cil
 
           # Android 16 SurfaceFlinger aborts on old-style phase offset props from my_product
           sudo tee mnt/etc/init/oos_sf.rc >/dev/null <<'RC'
