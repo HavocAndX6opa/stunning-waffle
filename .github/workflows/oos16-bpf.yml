@@ -1,0 +1,84 @@
+name: OOS16 port - 4 get bpf loader
+on:
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: LineageOS 23.2 gauguin zip
+        required: true
+        default: https://download.lineage.microg.org/gauguin/lineage-23.2-20260910-microG-gauguin.zip
+      donor_url:
+        description: OxygenOS 16 full OTA
+        required: true
+        default: https://huggingface.co/datasets/jujutser/OOS16/resolve/main/donor.zip
+
+jobs:
+  get:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Extract the tethering APEX files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_URL: ${{ inputs.base_url }}
+          DONOR_URL: ${{ inputs.donor_url }}
+        run: |
+          exec > >(tee -a build.log) 2>&1
+          set -euxo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo apt-get update
+          sudo apt-get install -y erofs-utils brotli unzip attr
+          gh release download -R ssut/payload-dumper-go -p '*linux_amd64.tar.gz' -O pd.tgz
+          tar xzf pd.tgz payload-dumper-go
+          curl -fsSLO https://raw.githubusercontent.com/xpirt/sdat2img/0eec6c264645ad610169b3c807175c437e1f3aa4/sdat2img.py
+          fetch() {
+            for try in $(seq 30); do
+              curl -fL -C - -o "$2" "$1" && return 0
+              sleep 5
+            done
+            return 1
+          }
+          fetch "$BASE_URL" base.zip
+          unzip -q base.zip 'system.*' -d raw
+          rm base.zip
+          brotli -d raw/system.new.dat.br -o raw/system.new.dat
+          python3 sdat2img.py raw/system.transfer.list raw/system.new.dat los.img >/dev/null
+          rm -rf raw
+          fetch "$DONOR_URL" donor.zip
+          unzip -q donor.zip payload.bin
+          rm donor.zip
+          ./payload-dumper-go -o donor -p system payload.bin
+          rm payload.bin
+          mv donor/system.img oos.img
+
+          mkdir m
+          for side in los oos; do
+            mkdir -p out/$side w/$side
+            sudo mount -o loop,ro $side.img m
+            ls -lZ m/system/apex > out/$side/list.txt
+            ls -lZ m/system/bin | grep -i bpf >> out/$side/list.txt || true
+            cp m/system/apex/*tether* w/$side/
+            sudo cp m/system/bin/bpfloader out/$side/platform_bpfloader || true
+            sudo umount m
+            a=$(ls w/$side/*tether*)
+            if unzip -l $a original_apex >/dev/null 2>&1; then
+              unzip -p $a original_apex > w/$side/orig.apex
+              a=w/$side/orig.apex
+            fi
+            unzip -p $a apex_payload.img > w/$side/payload.img
+            sudo mount -o loop,ro w/$side/payload.img m
+            sudo cp m/bin/netbpfload out/$side/
+            sudo cp m/lib64/libnetd_updatable.so out/$side/
+            sudo cp m/javalib/service-connectivity.jar out/$side/ || true
+            sudo getfattr -n security.selinux m/bin/netbpfload > out/$side/label.txt
+            sudo cp m/etc/*bpfload*rc out/$side/ || true
+            sudo umount m
+          done
+          sudo chown -R $(id -u) out
+          ls -lR out
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oos16-bpf
+          path: |
+            out/
+            build.log
