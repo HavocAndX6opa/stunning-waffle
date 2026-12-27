@@ -126,16 +126,6 @@ jobs:
           sudo tee mnt/bin/ooslog.sh >/dev/null <<'SH'
           d=/mnt/ooslog
           mkdir -p $d
-          # OnePlus auto-brightness has no curve for this screen and crashes system_server,
-          # so keep switching it off until the settings service has saved that
-          (
-            n=0
-            while [ $n -lt 1200 ]; do
-              /system/bin/cmd settings put system screen_brightness_mode 0 >/dev/null 2>&1
-              sleep 1
-              n=$((n+1))
-            done
-          ) &
           i=0
           started=
           while [ $i -lt 600 ]; do
@@ -200,6 +190,7 @@ jobs:
           lib_label=$(sudo getfattr --only-values -n security.selinux pm/lib64/libnetd_updatable.so | tr -d '\0')
           sudo chown $(id -u) netbpfload
           sudo umount pm
+          cp sm/system/framework/oplus-services.jar oplus-services.jar
           sudo umount sm
           python3 - <<'PATCH'
           import hashlib
@@ -262,6 +253,49 @@ jobs:
           sudo setfattr -n security.selinux -v u:object_r:vendor_configs_file:s0 mnt/etc/init/oos_sf.rc
           # testing only: lets the vendor init script set those props
           echo '(typepermissive vendor_init)' | sudo tee -a mnt/etc/selinux/vendor_sepolicy.cil
+
+          # OnePlus brightness code crashes when this screen has no curve: make the lookup
+          # return a fixed value instead
+          cat > jarpatch.py <<'JARPY'
+          import hashlib, struct, sys, zipfile, zlib
+          src, dst = sys.argv[1], sys.argv[2]
+          z = zipfile.ZipFile(src)
+          d = bytearray(z.read("classes.dex"))
+          assert hashlib.sha256(d).hexdigest() == "93da7f2a978281d2500d04927adc1a6e7817ec2b8f55c693a694b7d3cc5f74ea", "different OxygenOS version: oplus-services changed"
+          CODE = 0x4a7ed0                      # OplusDisplayBrightnessModel.getValueByCurve
+          assert struct.unpack_from("<I", d, CODE + 12)[0] == 42
+          old = bytes(d[CODE + 16:CODE + 16 + 84])
+          u = lambda a, b: old[a * 2:b * 2]    # original instructions, by 16-bit unit
+          new = b"".join([
+              u(0, 3), u(3, 4),                # name.isEmpty()
+              bytes([0x38, 0, 9, 0]),          # if not empty -> named curve
+              u(6, 8), u(8, 11), u(11, 12),    # default curve
+              bytes([0x28, 7]),                # goto check
+              u(31, 33), u(33, 36), u(36, 37), # named curve
+              bytes([0x38, 0, 7, 0]),          # check: curve missing -> fallback
+              u(37, 40), u(40, 41), u(41, 42), # curve.interpolate(value)
+              bytes([0x15, 0, 0x48, 0x43]),    # fallback: 200.0f
+              bytes([0x0f, 0]),
+          ])
+          d[CODE + 16:CODE + 16 + 84] = new + bytes(84 - len(new))
+          d[12:32] = hashlib.sha1(d[32:]).digest()
+          struct.pack_into("<I", d, 8, zlib.adler32(bytes(d[12:])))
+          with zipfile.ZipFile(dst, "w", zipfile.ZIP_STORED) as out:
+              for i in z.infolist():
+                  out.writestr(i.filename, bytes(d) if i.filename == "classes.dex" else z.read(i), zipfile.ZIP_STORED)
+          JARPY
+          python3 jarpatch.py oplus-services.jar oplus-services_oos.jar
+          sudo mkdir -p mnt/framework
+          sudo cp oplus-services_oos.jar mnt/framework/
+          sudo chmod 644 mnt/framework/oplus-services_oos.jar
+          sudo setfattr -n security.selinux -v u:object_r:system_file:s0 mnt/framework/oplus-services_oos.jar
+          sudo tee mnt/etc/init/oos_brightness.rc >/dev/null <<'RC'
+          on post-fs-data
+              mount none /vendor/framework/oplus-services_oos.jar /system/framework/oplus-services.jar bind
+          RC
+          sudo chmod 644 mnt/etc/init/oos_brightness.rc
+          sudo setfattr -n security.selinux -v u:object_r:vendor_configs_file:s0 mnt/etc/init/oos_brightness.rc
+          echo '(allow init system_file (file (getattr mounton)))' | sudo tee -a mnt/etc/selinux/vendor_sepolicy.cil
 
           # make the vendor SELinux policy compile against the OxygenOS platform policy
           cat > fix_sepolicy.py <<'PY'
