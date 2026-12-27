@@ -53,7 +53,8 @@ jobs:
           for side in los oos; do
             mkdir -p out/$side w/$side
             sudo mount -o loop,ro $side.img m
-            ls -lZ m/system/apex m/system/bin/*bpf* > out/$side/list.txt
+            ls -lZ m/system/apex > out/$side/list.txt
+            ls -lZ m/system/bin | grep -i bpf >> out/$side/list.txt || true
             cp m/system/apex/*tether* w/$side/
             sudo cp m/system/bin/bpfloader out/$side/platform_bpfloader || true
             sudo umount m
