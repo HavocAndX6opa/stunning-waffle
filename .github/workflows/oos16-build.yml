@@ -421,21 +421,68 @@ jobs:
           if [ $found = 0 ]; then echo "No first-stage fstab in boot ramdisk (file list is above)"; exit 1; fi
           ../magiskboot repack ../boot.img ../boot-oos.img
 
-      - name: Set first_api_level to 29
+      - name: Device properties and camera hole
         run: |
           exec > >(tee -a build.log) 2>&1
           set -euxo pipefail
-          # mount and copy so SELinux labels are kept when the image is rebuilt
-          mkdir mm mm_copy
-          sudo mount -t erofs -o loop,ro img/my_manifest.img mm
-          sudo cp -a mm/. mm_copy/
-          sudo umount mm
-          sudo grep -q '^ro.product.first_api_level=31' mm_copy/build.prop
-          sudo sed -i 's/^ro.product.first_api_level=31/ro.product.first_api_level=29/' mm_copy/build.prop
-          sudo mkfs.erofs -zlz4hc new_manifest.img mm_copy
-          sudo chown $(id -u) new_manifest.img
-          mv new_manifest.img img/my_manifest.img
-          fsck.erofs img/my_manifest.img
+          sudo apt-get install -y aapt
+          # name=value pairs to set wherever OxygenOS defines them
+          cat > props.txt <<'P'
+          ro.product.first_api_level=29
+          ro.vendor.oplus.market.name=Mi 10T Lite
+          ro.vendor.oplus.market.enname=Mi 10T Lite
+          ro.product.model=Mi 10T Lite
+          ro.oplus.display.screenSizeInches.primary=6.67
+          ro.oplus.display.screen.heteromorphism=476,0:604,124
+          ro.oplus.display.screenhole.positon=498,20:582,104
+          P
+          for p in my_manifest my_product; do
+            mkdir mm_$p copy_$p
+            sudo mount -t erofs -o loop,ro img/$p.img mm_$p
+            sudo cp -a mm_$p/. copy_$p/   # keeps SELinux labels
+            sudo umount mm_$p
+            while IFS= read -r line; do
+              key=${line%%=*}
+              sudo find copy_$p -name '*.prop' -type f -exec sed -i "s|^$key=.*|$line|" {} +
+            done < props.txt
+          done
+          # make sure every value is defined at least once
+          while IFS= read -r line; do
+            sudo grep -rqF --include='*.prop' "$line" copy_my_manifest copy_my_product ||
+              echo "$line" | sudo tee -a copy_my_manifest/build.prop
+          done < props.txt
+          # drop overlays that only draw the OnePlus camera cutout, and report any others that set it
+          for apk in $(sudo find copy_my_product -name '*.apk' -path '*overlay*'); do
+            names=$(aapt dump resources "$apk" | grep -oE 'spec resource 0x[0-9a-f]+ [^:]+:[^:]+' | awk '{print $NF}' || true)
+            if echo "$names" | grep -qi cutout; then
+              echo "CUTOUT OVERLAY: $apk"; echo "$names"
+              if [ -z "$(echo "$names" | grep -vi cutout)" ]; then sudo rm "$apk"; echo "removed"; fi
+            fi
+          done
+          for p in my_manifest my_product; do
+            sudo mkfs.erofs -zlz4hc -C65536 new_$p.img copy_$p
+            sudo chown $(id -u) new_$p.img
+            mv new_$p.img img/$p.img
+            fsck.erofs img/$p.img
+            sudo rm -rf copy_$p
+          done
+
+      - name: Find the "Version up to date" text (report only)
+        continue-on-error: true
+        run: |
+          exec > >(tee -a build.log) 2>&1
+          for p in my_stock my_product system_ext system; do
+            mkdir -p r_$p
+            sudo mount -t erofs -o loop,ro img/$p.img r_$p
+            for apk in $(find r_$p -name '*.apk'); do
+              if aapt dump strings "$apk" 2>/dev/null | grep -F 'Version up to date' >/dev/null; then
+                echo "FOUND in $p: $apk"
+                aapt dump badging "$apk" 2>/dev/null | grep '^package'
+                aapt dump --values resources "$apk" 2>/dev/null | grep -B2 -F 'Version up to date' | head -12
+              fi
+            done
+            sudo umount r_$p
+          done
 
       - name: Build super
         run: |
