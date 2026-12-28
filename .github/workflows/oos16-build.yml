@@ -35,9 +35,9 @@ jobs:
           pip install --break-system-packages -q androguard==4.1.4
           gh release download -R ssut/payload-dumper-go -p '*linux_amd64.tar.gz' -O pd.tgz
           tar xzf pd.tgz payload-dumper-go
-          curl -fsSLO https://raw.githubusercontent.com/xpirt/sdat2img/0eec6c264645ad610169b3c807175c437e1f3aa4/sdat2img.py
+          curl --retry 10 --retry-delay 5 -fsSLO https://raw.githubusercontent.com/xpirt/sdat2img/0eec6c264645ad610169b3c807175c437e1f3aa4/sdat2img.py
           for t in lpmake magiskboot; do
-            curl -fsSLO https://raw.githubusercontent.com/toraidl/coloros_port/e17439e62f2a700cfeba908d9222251c2aa80c43/bin/Linux/x86_64/$t
+            curl --retry 10 --retry-delay 5 -fsSLO https://raw.githubusercontent.com/toraidl/coloros_port/e17439e62f2a700cfeba908d9222251c2aa80c43/bin/Linux/x86_64/$t
             chmod +x $t
           done
 
