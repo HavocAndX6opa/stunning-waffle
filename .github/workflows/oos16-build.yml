@@ -127,27 +127,29 @@ jobs:
           sudo tee mnt/bin/ooslog.sh >/dev/null <<'SH'
           d=/mnt/ooslog
           mkdir -p $d
-          i=0
-          started=
-          while [ $i -lt 600 ]; do
-            grep -q " $d " /proc/mounts || mount -t ext4 /dev/block/bootdevice/by-name/cache $d
-            if grep -q " $d " /proc/mounts; then
-              if [ -z "$started" ]; then
-                # keep the last boot's logs
-                rm -rf $d/ooslog.old
-                mv $d/ooslog $d/ooslog.old
-                started=1
-              fi
-              mkdir -p $d/ooslog
-              # no OnePlus NFC hardware service here, so the NFC app only crash-loops
-              /system/bin/cmd package disable com.android.nfc >/dev/null 2>&1
-              dmesg > $d/ooslog/dmesg.txt
-              /system/bin/logcat -d -b all > $d/ooslog/logcat.txt 2>&1
-              getprop > $d/ooslog/props.txt
-              sync
-            fi
+          until grep -q " $d " /proc/mounts; do
+            mount -t ext4 /dev/block/bootdevice/by-name/cache $d
             sleep 1
-            i=$((i+1))
+          done
+          # keep the last boot's logs
+          rm -rf $d/ooslog.old
+          mv $d/ooslog $d/ooslog.old
+          o=$d/ooslog
+          mkdir -p $o
+          # live Android log, rotated so it never fills the partition
+          ( while true; do
+              /system/bin/logcat -b main,system,events,crash -v threadtime -f $o/logcat.txt -r 8192 -n 3
+              sleep 2
+            done ) &
+          while true; do
+            # no OnePlus NFC hardware service here, so the NFC app only crash-loops
+            /system/bin/cmd package disable com.android.nfc >/dev/null 2>&1
+            dmesg > $o/dmesg.txt
+            getprop > $o/props.txt
+            /system/bin/cmd overlay list > $o/overlays.txt 2>&1
+            /system/bin/dumpsys display > $o/display.txt 2>&1
+            /system/bin/dumpsys power > $o/power.txt 2>&1
+            sleep 15
           done
           SH
           sudo tee mnt/etc/init/ooslog.rc >/dev/null <<'RC'
