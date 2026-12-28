@@ -366,7 +366,10 @@ jobs:
           T='Lcom/android/server/theia/TheiaUtil;'
           python3 dexoff.py t1.jar "$T" notePowerkeyProcessStagePoint oplus-services_oos.jar
           python3 dexoff.py t2.jar "$T" notePowerkeyProcessEvent t1.jar
-          sudo cp t2.jar mnt/framework/oplus-services_oos.jar
+          # the battery code looks up a missing OnePlus charger service thousands of times a
+          # minute: stop the lookup
+          python3 dexoff.py t3.jar 'Lcom/android/server/OplusBatteryServiceFeature;' connectIChargerService t2.jar
+          sudo cp t3.jar mnt/framework/oplus-services_oos.jar
 
           # text overlay: the About device card says who ported it
           mkdir -p rro/res
@@ -483,6 +486,12 @@ jobs:
           # no camera-hole properties: OxygenOS then draws no black dot of its own
           sudo find copy_my_manifest copy_my_product -name '*.prop' -type f -exec sed -i \
             -e '/^ro\.oplus\.display\.screen\.heteromorphism=/d' -e '/^ro\.oplus\.display\.screenhole\.positon=/d' {} +
+          # the OnePlus notch/hole feature flags make SystemUI draw the black dot: remove them
+          for f in $(sudo grep -rliE --include='*.xml' 'heteromorphism|screen[._]hole|ear[._]?screen' copy_my_manifest copy_my_product || true); do
+            echo "screen feature flags in $f:"
+            sudo grep -iE 'heteromorphism|screen[._]hole|ear[._]?screen' "$f"
+            sudo sed -i -E '/<(oplus-feature|feature|app-feature)[^>]*(heteromorphism|screen[._]hole|ear[._]?screen)[^>]*\/>/Id' "$f"
+          done
           # make sure every value is defined at least once
           while IFS= read -r line; do
             sudo grep -rqF --include='*.prop' "$line" copy_my_manifest copy_my_product ||
