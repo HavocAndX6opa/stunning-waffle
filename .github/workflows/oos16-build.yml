@@ -466,6 +466,12 @@ jobs:
           (allow domain oos_logger (binder (call transfer)))
           CIL
 
+          # fingerprint: use this phone's AIDL side sensor instead of looking for OnePlus's old driver
+          sudo sed -i -e '/^vendor\.fingerprint\.aidl\.support=/d' -e '/^persist\.vendor\.fingerprint\.sensor_type=/d' mnt/build.prop
+          printf '\nvendor.fingerprint.aidl.support=1\npersist.vendor.fingerprint.sensor_type=side\n' | sudo tee -a mnt/build.prop
+          # OxygenOS has to be allowed to read those vendor properties
+          echo '(allow domain vendor_property_type (file (read getattr map open)))' | sudo tee -a mnt/etc/selinux/vendor_sepolicy.cil
+
           # make the vendor SELinux policy compile against the OxygenOS platform policy
           cat > fix_sepolicy.py <<'PY'
           # Drop vendor rules the donor platform policy does not know, until it compiles.
