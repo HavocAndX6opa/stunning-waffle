@@ -81,6 +81,8 @@ jobs:
           for f in img/system.img img/my_stock.img; do dump.erofs -s $f; done
 
       - name: Patch fstabs
+        env:
+          NO_ENCRYPTION: ${{ inputs.no_encryption }}
         run: |
           exec > >(tee -a build.log) 2>&1
           set -euxo pipefail
@@ -118,7 +120,7 @@ jobs:
               print("patched", path, new, sep="\n")
           PY
 
-          if [ "${{ inputs.no_encryption }}" = true ]; then touch noenc; fi
+          if [ "$NO_ENCRYPTION" = true ]; then touch noenc; fi
 
           # vendor (ext4): give it room and make it writable, then edit in place
           truncate -s +64M img/vendor.img
