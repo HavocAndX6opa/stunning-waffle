@@ -29,6 +29,7 @@ jobs:
           mkdir sdk
           cp "$(ls -d /usr/local/lib/android/sdk/platforms/android-* | sort -V | tail -1)/android.jar" sdk/
           cp "$(ls -d /usr/local/lib/android/sdk/build-tools/* | sort -V | tail -1)/aapt2" sdk/
+          cp "$(ls -d /usr/local/lib/android/sdk/build-tools/* | sort -V | tail -1)/lib/d8.jar" sdk/
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           sudo apt-get update
           sudo apt-get install -y erofs-utils e2fsprogs brotli unzip cpio flex attr apksigner
@@ -393,6 +394,75 @@ jobs:
           sudo cp rro/port.apk mnt/overlay/SerekPortOverlay.apk
           sudo chmod 644 mnt/overlay/SerekPortOverlay.apk
           sudo setfattr -n security.selinux -v u:object_r:vendor_overlay_file:s0 mnt/overlay/SerekPortOverlay.apk
+
+          # stand-in for missing OnePlus services: each power press waited 5 s for one of them
+          cat > FakeSvc.java <<'JAVA'
+          import android.os.Binder;
+          import android.os.IBinder;
+          import java.io.File;
+
+          /** Answers lookups for OnePlus services this phone lacks, so callers stop waiting 5 s. */
+          public class FakeSvc {
+              static void run(String out, String... cmd) {
+                  try {
+                      new ProcessBuilder(cmd).redirectErrorStream(true).redirectOutput(new File(out)).start().waitFor();
+                  } catch (Exception e) {
+                      System.out.println(e);
+                  }
+              }
+
+              public static void main(String[] args) throws Exception {
+                  String[] names = {
+                      "vendor.oplus.hardware.stability.oplus_project.IOplusProject/default",
+                      "vendor.oplus.hardware.performance.IPerformance/default",
+                      "ocenter",
+                  };
+                  Class<?> manager = Class.forName("android.os.ServiceManager");
+                  Binder[] keep = new Binder[names.length];
+                  for (int i = 0; i < names.length; i++) {
+                      keep[i] = new Binder();
+                      try {
+                          manager.getMethod("addService", String.class, IBinder.class).invoke(null, names[i], keep[i]);
+                          System.out.println("registered " + names[i]);
+                      } catch (Exception e) {
+                          System.out.println("could not register " + names[i] + ": " + e.getCause());
+                      }
+                  }
+                  String dir = "/mnt/ooslog/ooslog";
+                  while (true) {
+                      Thread.sleep(30000);
+                      new File(dir).mkdirs();
+                      run(dir + "/nfc.txt", "/system/bin/cmd", "package", "disable", "com.android.nfc");
+                      run(dir + "/windows.txt", "/system/bin/dumpsys", "window", "windows");
+                      run(dir + "/layers.txt", "/system/bin/dumpsys", "SurfaceFlinger", "--list");
+                  }
+              }
+          }
+          JAVA
+          javac -source 17 -target 17 -cp sdk/android.jar -d cls FakeSvc.java
+          java -cp sdk/d8.jar com.android.tools.r8.D8 --lib sdk/android.jar --min-api 34 --output fakesvc.jar cls/*.class
+          sudo cp fakesvc.jar mnt/framework/
+          sudo chmod 644 mnt/framework/fakesvc.jar
+          sudo setfattr -n security.selinux -v u:object_r:system_file:s0 mnt/framework/fakesvc.jar
+          sudo tee mnt/etc/init/oos_fakesvc.rc >/dev/null <<'RC'
+          service oos_fakesvc /system/bin/app_process /system/bin FakeSvc
+              setenv CLASSPATH /vendor/framework/fakesvc.jar
+              user root
+              group root system
+              seclabel u:r:oos_logger:s0
+              disabled
+
+          on post-fs-data
+              mkdir /mnt/ooslog 0755
+              mount ext4 /dev/block/bootdevice/by-name/cache /mnt/ooslog
+              start oos_fakesvc
+          RC
+          sudo chmod 644 mnt/etc/init/oos_fakesvc.rc
+          sudo setfattr -n security.selinux -v u:object_r:vendor_configs_file:s0 mnt/etc/init/oos_fakesvc.rc
+          sudo tee -a mnt/etc/selinux/vendor_sepolicy.cil >/dev/null <<'CIL'
+          (allow domain default_android_service (service_manager (find)))
+          (allow domain oos_logger (binder (call transfer)))
+          CIL
 
           # make the vendor SELinux policy compile against the OxygenOS platform policy
           cat > fix_sepolicy.py <<'PY'
