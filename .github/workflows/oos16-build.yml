@@ -328,10 +328,15 @@ jobs:
                            for m in c.get_methods() if m.get_name() == meth and m.get_code()]
                   if not found:
                       continue
-                  assert len(found) == 1 and found[0].get_descriptor().endswith(")V")
+                  assert len(found) == 1
+                  ret = found[0].get_descriptor().rsplit(")", 1)[1]
+                  assert ret in ("V", "I")
                   first = next(iter(found[0].get_code().get_bc().get_instructions())).get_length()
                   at = found[0].get_code_off() + 16
-                  d[at:at + first] = b"\x0e\x00" + bytes(first - 2)      # return-void, then nops
+                  # V: return-void. I: return -1. Then nops.
+                  code = b"\x0e\x00" if ret == "V" else b"\x12\xf0\x0f\x00"
+                  assert first >= len(code)
+                  d[at:at + first] = code + bytes(first - len(code))
                   d[12:32] = hashlib.sha1(d[32:]).digest()
                   struct.pack_into("<I", d, 8, zlib.adler32(bytes(d[12:])))
                   with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as new:
@@ -372,7 +377,10 @@ jobs:
           # the battery code looks up a missing OnePlus charger service thousands of times a
           # minute: stop the lookup
           python3 dexoff.py t3.jar 'Lcom/android/server/OplusBatteryServiceFeature;' connectIChargerService t2.jar
-          sudo cp t3.jar mnt/framework/oplus-services_oos.jar
+          # fingerprint: OnePlus's touch count is for its own sensor, so the screen showed no
+          # progress. -1 makes it take the total from this sensor's first report
+          python3 dexoff.py t4.jar 'Lcom/android/server/biometrics/sensors/fingerprint/FingerprintServiceExtImpl;' getEnrollmentTotalTimes t3.jar
+          sudo cp t4.jar mnt/framework/oplus-services_oos.jar
 
           # text overlay: the About device card says who ported it
           mkdir -p rro/res
