@@ -381,6 +381,15 @@ jobs:
           # progress. -1 makes it take the total from this sensor's first report
           python3 dexoff.py t4.jar 'Lcom/android/server/biometrics/sensors/fingerprint/FingerprintServiceExtImpl;' getEnrollmentTotalTimes t3.jar
           sudo cp t4.jar mnt/framework/oplus-services_oos.jar
+          # brightness: with no curve for this screen, moving the slider in auto mode crashed
+          # system_server. Turn off the methods that reshape the curve
+          B='Lcom/android/server/display/model/OplusDisplayBrightnessModel;'
+          cp t4.jar b.jar
+          for m in drag changeSplines changeSinglePulseSplines resetSpline; do
+            python3 dexoff.py b2.jar "$B" $m b.jar
+            mv b2.jar b.jar
+          done
+          sudo cp b.jar mnt/framework/oplus-services_oos.jar
 
           # text overlay: the About device card says who ported it
           mkdir -p rro/res
