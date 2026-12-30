@@ -14,6 +14,10 @@ on:
         description: Turn off /data encryption (only if it still reboots to recovery)
         type: boolean
         default: false
+      recovery_zip:
+        description: Also build a recovery flashable zip
+        type: boolean
+        default: false
 
 jobs:
   build:
@@ -676,6 +680,7 @@ jobs:
           retention-days: 1
 
       - name: Build recovery zip
+        if: inputs.recovery_zip
         run: |
           exec > >(tee -a build.log) 2>&1
           set -euxo pipefail
@@ -728,6 +733,7 @@ jobs:
           ls -lh OOS16-gauguin-recovery.zip
 
       - uses: actions/upload-artifact@v4
+        if: inputs.recovery_zip
         with:
           name: oos16-recovery-zip
           path: OOS16-gauguin-recovery.zip
