@@ -1,4 +1,4 @@
-name: OOS16 port - 5 get brightness jar
+name: OOS16 port - 5 get fingerprint screen
 on:
   workflow_dispatch:
     inputs:
@@ -31,18 +31,23 @@ jobs:
           ./payload-dumper-go -o img -p system,system_ext payload.bin
           rm payload.bin
           mkdir out m
-          for p in system system_ext; do
+          for p in system_ext system; do
             sudo mount -t erofs -o loop,ro img/$p.img m
-            while read -r jar; do
-              # the class name is inside the compressed dex files
-              if unzip -p "$jar" 'classes*.dex' 2>/dev/null | grep -a -c 'com/android/server/display/model/OplusDisplayBrightnessModel;' >/dev/null; then
-                cp "$jar" out/
-                echo "$p ${jar#m/}" >> out/where.txt
-              fi
-            done < <(find m -name '*.jar')
+            apk=$(find m -name Settings.apk | head -1)
+            if [ -n "$apk" ]; then
+              echo "$p ${apk#m/}" | tee out/where.txt
+              for dex in $(unzip -Z1 "$apk" 'classes*.dex'); do
+                if unzip -p "$apk" $dex | grep -a -c 'feature/fingerprint/NewFingerEnrollActivity;' >/dev/null; then
+                  unzip -p "$apk" $dex > out/$dex
+                fi
+              done
+              sudo umount m
+              break
+            fi
             sudo umount m
           done
-          cat out/where.txt
+          ls -l out
+          ls out/*.dex
 
       - uses: actions/upload-artifact@v4
         with:
