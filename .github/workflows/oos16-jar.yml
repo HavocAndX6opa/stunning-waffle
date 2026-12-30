@@ -33,7 +33,7 @@ jobs:
           mkdir out m
           for p in system_ext system; do
             sudo mount -t erofs -o loop,ro img/$p.img m
-            apk=$(find m -name Settings.apk | head -1)
+            apk=$(sudo find m -name Settings.apk -print -quit)
             if [ -n "$apk" ]; then
               echo "$p ${apk#m/}" | tee out/where.txt
               for dex in $(unzip -Z1 "$apk" 'classes*.dex'); do
