@@ -489,6 +489,32 @@ jobs:
           # OxygenOS has to be allowed to read those vendor properties
           echo '(allow domain vendor_property_type (file (read getattr map open)))' | sudo tee -a mnt/etc/selinux/vendor_sepolicy.cil
 
+          # camera: OnePlus keeps this library in my_product/product_overlay, which is never laid
+          # over /product here, so apps can't find it. Copy it to vendor and register it there
+          mkdir camlib
+          sudo mount -t erofs -o loop,ro img/my_product.img camlib
+          src=camlib/product_overlay/framework
+          sudo test -f $src/com.oplus.camera.unit.sdk.jar
+          echo '<?xml version="1.0" encoding="utf-8"?>' > camera.xml
+          echo '<permissions>' >> camera.xml
+          for lib in com.oplus.camera.unit.sdk:com.oplus.camera.unit.sdk \
+                     com.oppo.camera.unit.sdk:com.oplus.camera.unit.sdk \
+                     com.oplus.camera.unit.sdk.adapter:com.oplus.camera.unit.sdk.adapter; do
+            name=${lib%:*}
+            jar=${lib#*:}.jar
+            if ! sudo test -f $src/$jar; then echo "no $jar in this OTA, skipping $name"; continue; fi
+            sudo cp $src/$jar mnt/framework/$jar
+            sudo chmod 644 mnt/framework/$jar
+            sudo setfattr -n security.selinux -v u:object_r:system_file:s0 mnt/framework/$jar
+            echo "    <library name=\"$name\" file=\"/vendor/framework/$jar\" />" >> camera.xml
+          done
+          echo '</permissions>' >> camera.xml
+          cat camera.xml
+          sudo cp camera.xml mnt/etc/permissions/oos_camera_libs.xml
+          sudo chmod 644 mnt/etc/permissions/oos_camera_libs.xml
+          sudo setfattr -n security.selinux -v u:object_r:vendor_configs_file:s0 mnt/etc/permissions/oos_camera_libs.xml
+          sudo umount camlib
+
           # make the vendor SELinux policy compile against the OxygenOS platform policy
           cat > fix_sepolicy.py <<'PY'
           # Drop vendor rules the donor platform policy does not know, until it compiles.
