@@ -20,7 +20,9 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
           sudo apt-get update
           sudo apt-get install -y erofs-utils
-          sudo pip install --break-system-packages -q androguard==4.1.4
+          # own environment, so pip never touches Ubuntu's Python packages
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q androguard==4.1.4
           gh release download -R ssut/payload-dumper-go -p '*linux_amd64.tar.gz' -O pd.tgz
           tar xzf pd.tgz payload-dumper-go
           ok=
@@ -31,7 +33,7 @@ jobs:
           [ -n "$ok" ]
           unzip -q donor.zip payload.bin
           rm donor.zip
-          parts="odm vendor system system_ext product my_product my_stock my_region"
+          parts="odm vendor system system_ext product my_product my_stock my_region my_heytap my_bigball my_carrier my_company my_engineering my_preload my_manifest"
           ./payload-dumper-go -o img -p "$(echo $parts | tr ' ' ,)" payload.bin >/dev/null
           rm payload.bin
 
@@ -45,12 +47,14 @@ jobs:
               for name in files:
                   path = os.path.join(folder, name)
                   rel = part + "/" + os.path.relpath(path, root)
-                  if name.endswith(".xml") and "/permissions/" in path or "/sysconfig/" in path:
+                  if os.path.islink(path):
+                      continue
+                  if name.endswith(".xml") and ("/permissions/" in path or "/sysconfig/" in path):
                       text = open(path, errors="replace").read()
                       if "oplus" in text and "camera" in text and "<library" in text:
                           shutil.copy(path, "out/" + rel.replace("/", "__"))
                           print("LIBRARY LIST", rel)
-                  if not name.endswith((".jar", ".apk")) or os.path.islink(path):
+                  if not name.endswith((".jar", ".apk")):
                       continue
                   try:
                       z = zipfile.ZipFile(path)
@@ -65,14 +69,17 @@ jobs:
                       pass
           PY
           mkdir out m
+          touch out/where.txt
           for p in $parts; do
+            if [ ! -f img/$p.img ]; then echo "not in OTA: $p"; continue; fi
             sudo mount -t erofs -o loop,ro img/$p.img m
-            sudo python3 find.py $p m | tee -a out/where.txt
+            sudo /tmp/venv/bin/python find.py $p m | tee -a out/where.txt
             sudo umount m
             rm img/$p.img
           done
           sudo chown -R $(id -u) out
           echo ---; cat out/where.txt
+          grep -q '^DEFINES' out/where.txt || echo "::warning::No file defines the class"
 
       - uses: actions/upload-artifact@v4
         with:
