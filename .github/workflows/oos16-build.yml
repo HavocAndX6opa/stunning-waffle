@@ -14,10 +14,6 @@ on:
         description: Turn off /data encryption (only if it still reboots to recovery)
         type: boolean
         default: false
-      recovery_zip:
-        description: Also build a recovery flashable zip
-        type: boolean
-        default: false
 
 jobs:
   build:
@@ -74,32 +70,8 @@ jobs:
             brotli -d raw/$p.new.dat.br -o raw/$p.new.dat
             python3 sdat2img.py raw/$p.transfer.list raw/$p.new.dat img/$p.img >/dev/null
           done
-          # OnePlus Camera needs OnePlus's camera HAL, which this phone does not have:
-          # take LineageOS's camera (Aperture) from the base zip to use instead
-          for p in system_ext product system; do
-            [ -f raw/$p.new.dat.br ] || continue
-            brotli -d raw/$p.new.dat.br -o raw/$p.new.dat
-            python3 sdat2img.py raw/$p.transfer.list raw/$p.new.dat raw/$p.img >/dev/null
-            rm raw/$p.new.dat
-            mkdir -p base_mnt
-            sudo mount -o loop,ro raw/$p.img base_mnt
-            apk=$(sudo find base_mnt -name 'Aperture*.apk' -path '*app/*' -print -quit)
-            [ -z "$apk" ] || sudo cp "$apk" Aperture.apk
-            sudo umount base_mnt
-            rm raw/$p.img
-            [ ! -f Aperture.apk ] || break
-          done
-          [ -f Aperture.apk ] || { echo "Aperture not found in the base zip"; exit 1; }
-          sudo chown "$(id -u)" Aperture.apk
-          unzip -l Aperture.apk classes.dex  # fails if the code was stripped from the apk
           cp raw/boot.img raw/vbmeta.img .
-          # keep the installer, firmware and boot images for the recovery zip; the
-          # LineageOS system partitions are replaced by the ported ones later
-          for p in system system_ext product vendor odm; do
-            rm -f raw/$p.new.dat.br raw/$p.new.dat raw/$p.transfer.list raw/$p.patch.dat
-          done
-          mv raw zip
-          rm base.zip
+          rm -rf raw base.zip
           fetch "$DONOR_URL" donor.zip
           unzip -q donor.zip payload.bin
           rm donor.zip
@@ -151,19 +123,13 @@ jobs:
           if [ "$NO_ENCRYPTION" = true ]; then touch noenc; fi
 
           # vendor (ext4): give it room and make it writable, then edit in place
-          truncate -s +96M img/vendor.img
+          truncate -s +64M img/vendor.img
           e2fsck -fy img/vendor.img || [ $? -le 1 ]
           resize2fs img/vendor.img
           e2fsck -fy -E unshare_blocks img/vendor.img || [ $? -le 1 ]
           mkdir -p mnt
           sudo mount -o loop,rw img/vendor.img mnt
           sudo python3 patch_fstab.py mnt/etc/fstab.default
-          # camera: install Aperture as a normal vendor app
-          sudo mkdir -p mnt/app/Aperture
-          sudo cp Aperture.apk mnt/app/Aperture/Aperture.apk
-          sudo chmod 755 mnt/app/Aperture
-          sudo chmod 644 mnt/app/Aperture/Aperture.apk
-          sudo setfattr -n security.selinux -v u:object_r:vendor_app_file:s0 mnt/app mnt/app/Aperture mnt/app/Aperture/Aperture.apk
           # debug logger: saves boot logs to the cache partition so a hang can be read
           sudo tee mnt/bin/ooslog.sh >/dev/null <<'SH'
           d=/mnt/ooslog
@@ -185,14 +151,6 @@ jobs:
           while true; do
             # no OnePlus NFC hardware service here, so the NFC app only crash-loops
             /system/bin/cmd package disable com.android.nfc >/dev/null 2>&1
-            # hide OnePlus Camera, but only once the replacement is installed
-            /system/bin/cmd package path org.lineageos.aperture >/dev/null 2>&1 &&
-              /system/bin/cmd package disable-user --user 0 com.oplus.camera >/dev/null 2>&1
-            # side fingerprint: unlock only while the screen is already on
-            if [ "$(getprop sys.boot_completed)" = 1 ]; then
-              /system/bin/settings put secure sfps_require_screen_on_to_auth_enabled 1
-              /system/bin/settings put secure sfps_performant_auth_enabled_v2 0
-            fi
             dmesg > $o/dmesg.txt
             getprop > $o/props.txt
             /system/bin/cmd overlay list > $o/overlays.txt 2>&1
@@ -677,67 +635,6 @@ jobs:
         with:
           name: oos16-images
           path: out/
-          retention-days: 1
-
-      - name: Build recovery zip
-        if: inputs.recovery_zip
-        run: |
-          exec > >(tee -a build.log) 2>&1
-          set -euxo pipefail
-          rm out/super.img  # already uploaded, and the runner needs the space
-          cat > mkzip.py <<'PY'
-          import glob, os, re, subprocess
-          GROUP = 9122611200
-          script = "zip/META-INF/com/google/android/updater-script"
-          old = open(script).read()
-          print(old)
-          # keep LineageOS's device check and its raw flashes (boot, dtbo, vbmeta, firmware)
-          keep = []
-          for st in re.split(r";[ \t]*\n", old):
-              st = st.strip()
-              if "update_dynamic_partitions" in st or "block_image_" in st:
-                  continue
-              if st.startswith("assert(getprop") or ("package_extract_file(" in st and "/dev/block/" in st):
-                  keep.append(st + ";")
-          assert any('"boot.img"' in k for k in keep), "boot flash not found in updater-script"
-          ops = ["remove_all_groups", f"add_group qti_dynamic_partitions {GROUP}"]
-          body = []
-          for img in sorted(glob.glob("img/*.img")):
-              p = os.path.basename(img)[:-4]
-              size = os.path.getsize(img)
-              assert size % 4096 == 0, p
-              n = size // 4096
-              ops += [f"add {p} qti_dynamic_partitions", f"resize {p} {size}"]
-              open(f"zip/{p}.transfer.list", "w").write(f"4\n{n}\n0\n0\nnew 2,0,{n}\n")
-              open(f"zip/{p}.patch.dat", "w").close()
-              subprocess.run(["brotli", "-q", "4", "-o", f"zip/{p}.new.dat.br", img], check=True)
-              os.remove(img)
-              body += [f'ui_print("Flashing {p}...");',
-                       f'block_image_update(map_partition("{p}"), package_extract_file("{p}.transfer.list"), '
-                       f'"{p}.new.dat.br", "{p}.patch.dat") || abort("Failed to flash {p}");']
-          open("zip/dynamic_partitions_op_list", "w").write("\n".join(ops) + "\n")
-          new = ['ui_print("OxygenOS 16 port by Serek1733");']
-          new += [k for k in keep if k.startswith("assert(")]
-          new += ['assert(update_dynamic_partitions(package_extract_file("dynamic_partitions_op_list")));']
-          new += body
-          new += [k for k in keep if not k.startswith("assert(")]
-          new += ['ui_print("Done. On a first install, format data before booting.");']
-          text = "\n".join(new) + "\n"
-          open(script, "w").write(text)
-          print(text)
-          PY
-          cp boot-oos.img zip/boot.img
-          python3 mkzip.py
-          (cd zip && zip -r -0 -q ../OOS16-gauguin-recovery.zip .)
-          rm -rf zip
-          ls -lh OOS16-gauguin-recovery.zip
-
-      - uses: actions/upload-artifact@v4
-        if: inputs.recovery_zip
-        with:
-          name: oos16-recovery-zip
-          path: OOS16-gauguin-recovery.zip
-          compression-level: 0
           retention-days: 1
 
       - uses: actions/upload-artifact@v4
