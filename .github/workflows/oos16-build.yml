@@ -161,7 +161,7 @@ jobs:
           if [ "$NO_ENCRYPTION" = true ]; then touch noenc; fi
 
           # vendor (ext4): give it room and make it writable, then edit in place
-          truncate -s +64M img/vendor.img
+          truncate -s +128M img/vendor.img
           e2fsck -fy img/vendor.img || [ $? -le 1 ]
           resize2fs img/vendor.img
           e2fsck -fy -E unshare_blocks img/vendor.img || [ $? -le 1 ]
@@ -549,6 +549,40 @@ jobs:
           printf '\nvendor.fingerprint.aidl.support=1\npersist.vendor.fingerprint.sensor_type=side\n' | sudo tee -a mnt/build.prop
           # OxygenOS has to be allowed to read those vendor properties
           echo '(allow domain vendor_property_type (file (read getattr map open)))' | sudo tee -a mnt/etc/selinux/vendor_sepolicy.cil
+
+          # Face unlock: the LineageOS vendor has no face HAL at all ("FaceManager: No sensors"),
+          # so add the open-source AIDL one (software matching, "convenience" strength)
+          curl --retry 10 --retry-delay 5 -fsSL -o fu.zip https://github.com/ashcroft-oss-labs/oplus-faceunlock-aidl/releases/download/v0.1.0/fu-oss-odm-aarch64-v0.1.0.zip
+          echo "4e6903638847d48aeeb9ce7a69acd1473040b63f9670ae6b1d5e223e943a5fb3  fu.zip" | sha256sum -c
+          unzip -q fu.zip 'odm/*' -d fu
+          for l in libcamera2ndk_vendor.so libmediandk.so; do
+            [ -f mnt/lib64/$l ] || echo "WARNING: /vendor/lib64/$l missing, face camera may fail"
+          done
+          for t in hal_face_default hal_face_default_exec; do
+            sudo grep -q "(type $t)" mnt/etc/selinux/vendor_sepolicy.cil || { echo "vendor policy has no $t"; exit 1; }
+          done
+          face=mnt/bin/hw/vendor.oplus.hardware.biometrics.face@1.0-service_uff
+          sudo install -D -m 755 "fu/odm/bin/hw/${face##*/}" "$face"
+          sudo setfattr -n security.selinux -v u:object_r:hal_face_default_exec:s0 "$face"
+          sudo mkdir -p mnt/etc/face_oss mnt/etc/vintf/manifest mnt/etc/permissions
+          sudo cp fu/odm/etc/face_oss/*.onnx mnt/etc/face_oss/
+          sudo cp fu/odm/etc/vintf/manifest/manifest_oplus_face.xml mnt/etc/vintf/manifest/
+          sed 's|/odm/bin/hw/|/vendor/bin/hw/|' fu/odm/etc/init/*.rc | sudo tee mnt/etc/init/oos_face.rc
+          echo '<permissions><feature name="android.hardware.biometrics.face"/></permissions>' |
+            sudo tee mnt/etc/permissions/android.hardware.biometrics.face.xml
+          sudo chmod 755 mnt/etc/face_oss
+          sudo chmod 644 mnt/etc/face_oss/*.onnx mnt/etc/init/oos_face.rc \
+            mnt/etc/vintf/manifest/manifest_oplus_face.xml mnt/etc/permissions/android.hardware.biometrics.face.xml
+          sudo setfattr -n security.selinux -v u:object_r:vendor_configs_file:s0 mnt/etc/face_oss mnt/etc/face_oss/*.onnx \
+            mnt/etc/init/oos_face.rc mnt/etc/vintf/manifest/manifest_oplus_face.xml mnt/etc/permissions/android.hardware.biometrics.face.xml
+          # debug=1 while testing
+          printf '\npersist.vendor.fuoss.model_dir=/vendor/etc/face_oss\npersist.vendor.fuoss.debug=1\n' | sudo tee -a mnt/build.prop
+          # testing only: permissive face HAL, plus the camera server's callbacks into it
+          sudo tee -a mnt/etc/selinux/vendor_sepolicy.cil >/dev/null <<'CIL'
+          (typepermissive hal_face_default)
+          (allow cameraserver hal_face_default (binder (call transfer)))
+          (allow cameraserver hal_face_default (fd (use)))
+          CIL
 
           # make the vendor SELinux policy compile against the OxygenOS platform policy
           cat > fix_sepolicy.py <<'PY'
