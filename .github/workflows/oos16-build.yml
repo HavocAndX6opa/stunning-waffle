@@ -1,4 +1,4 @@
-name: OOS16 port - 2 build (test image)
+name: OOS16 port - 2 build (full fastboot ROM)
 on:
   workflow_dispatch:
     inputs:
@@ -19,12 +19,16 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
+
       - name: Tools
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           exec > >(tee -a build.log) 2>&1
           set -euxo pipefail
+          # both must be in the repository root
+          ls -l bakasu-Image.xz oxygen_bootanim_module.zip
           # keep the two Android SDK files the text overlay needs, then free space
           mkdir sdk
           cp "$(ls -d /usr/local/lib/android/sdk/platforms/android-* | sort -V | tail -1)/android.jar" sdk/
@@ -71,6 +75,40 @@ jobs:
             python3 sdat2img.py raw/$p.transfer.list raw/$p.new.dat img/$p.img >/dev/null
           done
           cp raw/boot.img raw/vbmeta.img .
+          # full fastboot ROM: keep every other image and firmware file the LineageOS zip flashes
+          cat > collect.py <<'PY'
+          import glob, os, re, shutil
+          script = open("raw/META-INF/com/google/android/updater-script").read()
+          found = re.findall(r'package_extract_file\(\s*"([^"]+)"\s*,\s*"/dev/block/\S*?by-name/([^"]+)"', script)
+          # loose images in the zip root that the script does not name
+          named = {f for f, _ in found}
+          found += [(os.path.basename(f), os.path.basename(f)[:-4]) for f in glob.glob("raw/*.img")
+                    if os.path.basename(f) not in named]
+          os.makedirs("lineage", exist_ok=True)
+          with open("lineage.txt", "w") as out:
+              for f, part in found:
+                  # boot, vbmeta and super come from this build; never touch user data
+                  if part in ("boot", "vbmeta", "super", "recovery", "userdata", "cache") or not os.path.exists("raw/" + f):
+                      continue
+                  shutil.copy("raw/" + f, f"lineage/{part}.img")
+                  out.write(part + "\n")
+                  print("from LineageOS:", f, "->", part)
+          for f in glob.glob("raw/firmware-update/*"):
+              if f[4:] not in {x for x, _ in found}:
+                  print("WARNING: not flashed by updater-script, left out:", f[4:])
+          PY
+          python3 collect.py
+          # dtbo is published next to the zip, not necessarily inside it
+          for part in dtbo; do
+            url=${BASE_URL%.zip}-$part.img
+            name=${url##*/}
+            fetch "$url" "$name"
+            fetch "$url.sha256sum" "$name.sha256sum"
+            sha256sum -c "$name.sha256sum"
+            mv "$name" "lineage/$part.img"
+            rm "$name.sha256sum"
+            echo "$part" >> lineage.txt
+          done
           rm -rf raw base.zip
           fetch "$DONOR_URL" donor.zip
           unzip -q donor.zip payload.bin
@@ -483,37 +521,34 @@ jobs:
           (allow domain oos_logger (binder (call transfer)))
           CIL
 
+          # custom boot animation: used only if the flash script put one on the cache partition
+          sudo tee mnt/bin/oosbootanim.sh >/dev/null <<'SH'
+          d=/mnt/ooslog
+          mkdir -p $d
+          grep -q " $d " /proc/mounts || mount -t ext4 /dev/block/bootdevice/by-name/cache $d
+          src=$d/bootanimation.zip
+          [ -f $src ] || exit 0
+          for dir in /my_product/media /my_product/media/bootanimation /my_region/media /my_region/media/bootanimation /my_stock/media /my_stock/media/bootanimation /oem/media /product/media /system/media; do
+            for t in $dir/bootanimation*.zip; do
+              [ -f $t ] || continue
+              chcon "$(ls -Z $t | awk '{print $1}')" $src
+              chmod 644 $src
+              mount -o bind $src $t
+            done
+          done
+          SH
+          # the z keeps this after oos_fakesvc.rc, which creates the mount point
+          printf 'on post-fs-data\n    exec u:r:oos_logger:s0 root root -- /vendor/bin/sh /vendor/bin/oosbootanim.sh\n' | sudo tee mnt/etc/init/oos_zbootanim.rc
+          sudo chmod 755 mnt/bin/oosbootanim.sh
+          sudo chmod 644 mnt/etc/init/oos_zbootanim.rc
+          sudo setfattr -n security.selinux -v u:object_r:vendor_file:s0 mnt/bin/oosbootanim.sh
+          sudo setfattr -n security.selinux -v u:object_r:vendor_configs_file:s0 mnt/etc/init/oos_zbootanim.rc
+
           # fingerprint: use this phone's AIDL side sensor instead of looking for OnePlus's old driver
           sudo sed -i -e '/^vendor\.fingerprint\.aidl\.support=/d' -e '/^persist\.vendor\.fingerprint\.sensor_type=/d' mnt/build.prop
           printf '\nvendor.fingerprint.aidl.support=1\npersist.vendor.fingerprint.sensor_type=side\n' | sudo tee -a mnt/build.prop
           # OxygenOS has to be allowed to read those vendor properties
           echo '(allow domain vendor_property_type (file (read getattr map open)))' | sudo tee -a mnt/etc/selinux/vendor_sepolicy.cil
-
-          # camera: OnePlus keeps this library in my_product/product_overlay, which is never laid
-          # over /product here, so apps can't find it. Copy it to vendor and register it there
-          mkdir camlib
-          sudo mount -t erofs -o loop,ro img/my_product.img camlib
-          src=camlib/product_overlay/framework
-          sudo test -f $src/com.oplus.camera.unit.sdk.jar
-          echo '<?xml version="1.0" encoding="utf-8"?>' > camera.xml
-          echo '<permissions>' >> camera.xml
-          for lib in com.oplus.camera.unit.sdk:com.oplus.camera.unit.sdk \
-                     com.oppo.camera.unit.sdk:com.oplus.camera.unit.sdk \
-                     com.oplus.camera.unit.sdk.adapter:com.oplus.camera.unit.sdk.adapter; do
-            name=${lib%:*}
-            jar=${lib#*:}.jar
-            if ! sudo test -f $src/$jar; then echo "no $jar in this OTA, skipping $name"; continue; fi
-            sudo cp $src/$jar mnt/framework/$jar
-            sudo chmod 644 mnt/framework/$jar
-            sudo setfattr -n security.selinux -v u:object_r:system_file:s0 mnt/framework/$jar
-            echo "    <library name=\"$name\" file=\"/vendor/framework/$jar\" />" >> camera.xml
-          done
-          echo '</permissions>' >> camera.xml
-          cat camera.xml
-          sudo cp camera.xml mnt/etc/permissions/oos_camera_libs.xml
-          sudo chmod 644 mnt/etc/permissions/oos_camera_libs.xml
-          sudo setfattr -n security.selinux -v u:object_r:vendor_configs_file:s0 mnt/etc/permissions/oos_camera_libs.xml
-          sudo umount camlib
 
           # make the vendor SELinux policy compile against the OxygenOS platform policy
           cat > fix_sepolicy.py <<'PY'
@@ -580,6 +615,9 @@ jobs:
           done
           if [ $found = 0 ]; then echo "No first-stage fstab in boot ramdisk (file list is above)"; exit 1; fi
           ../magiskboot repack ../boot.img ../boot-oos.img
+          # same boot image and patched ramdisk, with the BakaSU kernel
+          xz -dc ../bakasu-Image.xz > kernel
+          ../magiskboot repack ../boot.img ../boot-bakasu.img
 
       - name: Device properties and camera hole
         run: |
@@ -655,11 +693,55 @@ jobs:
             "${args[@]}" --sparse --output out/super.img
           cp boot-oos.img out/boot.img
           cp vbmeta.img out/
-          ls -l out
+          mkdir out/images
+          mv out/boot.img out/vbmeta.img out/super.img out/images/
+          cp boot-bakasu.img out/images/
+          # small ext4 image for the cache partition, holding only the boot animation
+          mkdir ba
+          unzip -p oxygen_bootanim_module.zip bootanimation.zip > ba/bootanimation.zip
+          mke2fs -q -t ext4 -m 0 -d ba out/images/bootanim.img 128M
+          cat > flashgen.py <<'PY'
+          import os, shutil
+          parts = list(dict.fromkeys(open("lineage.txt").read().split()))
+          for p in parts:
+              shutil.move(f"lineage/{p}.img", f"out/images/{p}.img")
+          before = [(p, "") for p in parts] + [("vbmeta", "--disable-verity --disable-verification ")]
+
+          sh = ["#!/bin/sh", "set -e", 'cd "$(dirname "$0")"',
+                "fastboot getvar product 2>&1 | grep -qi 'product: *gauguin' || { echo 'Not a gauguin phone in fastboot mode. Stopping.'; exit 1; }",
+                "boot=boot.img", "printf 'Root with BakaSU? (y/N): '", "read bsu",
+                'case "$bsu" in [Yy]*) boot=boot-bakasu.img ;; esac',
+                "printf 'Use the custom boot animation? (y/N): '", "read anim",
+                "printf 'This ERASES ALL DATA. Type yes to continue: '", "read ok", '[ "$ok" = yes ] || exit 1']
+          sh += [f"fastboot {o}flash {p} images/{p}.img" for p, o in before]
+          sh += ['fastboot flash boot "images/$boot"', "fastboot flash super images/super.img", "fastboot -w",
+                 'case "$anim" in [Yy]*) fastboot flash cache images/bootanim.img ;; esac', "fastboot reboot"]
+
+          bat = ["@echo off", 'cd /d "%~dp0"',
+                 'fastboot getvar product 2>&1 | findstr /i /r /c:"product: *gauguin" >nul || goto wrong',
+                 "set boot=boot.img", "set bsu=n", "set /p bsu=Root with BakaSU? (y/N): ",
+                 'if /i "%bsu%"=="y" set boot=boot-bakasu.img',
+                 "set anim=n", "set /p anim=Use the custom boot animation? (y/N): ",
+                 "echo This ERASES ALL DATA.", "set ok=n", "set /p ok=Type yes to continue: ",
+                 'if /i not "%ok%"=="yes" exit /b 1']
+          bat += [f"fastboot {o}flash {p} images\\{p}.img || goto fail" for p, o in before]
+          bat += ["fastboot flash boot images\\%boot% || goto fail", "fastboot flash super images\\super.img || goto fail",
+                  "fastboot -w || goto fail",
+                  'if /i "%anim%"=="y" fastboot flash cache images\\bootanim.img || goto fail',
+                  "fastboot reboot", "pause", "exit /b 0",
+                  ":wrong", "echo Not a gauguin phone in fastboot mode. Stopping.", "pause", "exit /b 1",
+                  ":fail", "echo FLASHING FAILED. Do not reboot, fix the error and run this again.", "pause", "exit /b 1"]
+
+          open("out/flash_all.sh", "w", newline="\n").write("\n".join(sh) + "\n")
+          open("out/flash_all.bat", "w", newline="\r\n").write("\n".join(bat) + "\n")
+          os.chmod("out/flash_all.sh", 0o755)
+          PY
+          python3 flashgen.py
+          ls -lR out
 
       - uses: actions/upload-artifact@v4
         with:
-          name: oos16-images
+          name: oos16-fastboot-rom
           path: out/
           retention-days: 1
 
