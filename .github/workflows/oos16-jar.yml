@@ -1,4 +1,4 @@
-name: OOS16 port - 5 get fingerprint screen
+name: OOS16 port - 5 find camera library
 on:
   workflow_dispatch:
     inputs:
@@ -11,45 +11,70 @@ jobs:
   get:
     runs-on: ubuntu-24.04
     steps:
-      - name: Find the file with the brightness code
+      - name: Find the file with the missing camera class
         env:
           GH_TOKEN: ${{ github.token }}
           DONOR_URL: ${{ inputs.donor_url }}
         run: |
-          set -euxo pipefail
+          set -euo pipefail
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo apt-get update
+          sudo apt-get install -y erofs-utils
+          sudo pip install --break-system-packages -q androguard==4.1.4
           gh release download -R ssut/payload-dumper-go -p '*linux_amd64.tar.gz' -O pd.tgz
           tar xzf pd.tgz payload-dumper-go
           ok=
           for try in $(seq 30); do
-            if curl -fL -C - -o donor.zip "$DONOR_URL"; then ok=1; break; fi
+            if curl -fsSL -C - -o donor.zip "$DONOR_URL"; then ok=1; break; fi
             sleep 5
           done
           [ -n "$ok" ]
           unzip -q donor.zip payload.bin
           rm donor.zip
-          ./payload-dumper-go -o img -p system,system_ext payload.bin
+          parts="odm vendor system system_ext product my_product my_stock my_region"
+          ./payload-dumper-go -o img -p "$(echo $parts | tr ' ' ,)" payload.bin >/dev/null
           rm payload.bin
+
+          cat > find.py <<'PY'
+          import os, shutil, sys, zipfile
+          from loguru import logger; logger.remove()
+          from androguard.core.dex import DEX
+          WANT = "Lcom/oplus/ocs/camera/appinterface/adapter/CameraAdapterUtils;"
+          part, root = sys.argv[1], sys.argv[2]
+          for folder, _, files in os.walk(root):
+              for name in files:
+                  path = os.path.join(folder, name)
+                  rel = part + "/" + os.path.relpath(path, root)
+                  if name.endswith(".xml") and "/permissions/" in path or "/sysconfig/" in path:
+                      text = open(path, errors="replace").read()
+                      if "oplus" in text and "camera" in text and "<library" in text:
+                          shutil.copy(path, "out/" + rel.replace("/", "__"))
+                          print("LIBRARY LIST", rel)
+                  if not name.endswith((".jar", ".apk")) or os.path.islink(path):
+                      continue
+                  try:
+                      z = zipfile.ZipFile(path)
+                      for dex in [n for n in z.namelist() if n.startswith("classes") and n.endswith(".dex")]:
+                          data = z.read(dex)
+                          if WANT.encode() in data and any(c.get_name() == WANT for c in DEX(data).get_classes()):
+                              print("DEFINES", rel, os.path.getsize(path))
+                              if os.path.getsize(path) < 25_000_000:
+                                  shutil.copy(path, "out/" + rel.replace("/", "__"))
+                              break
+                  except zipfile.BadZipFile:
+                      pass
+          PY
           mkdir out m
-          for p in system_ext system; do
+          for p in $parts; do
             sudo mount -t erofs -o loop,ro img/$p.img m
-            apk=$(sudo find m -name Settings.apk -print -quit)
-            if [ -n "$apk" ]; then
-              echo "$p ${apk#m/}" | tee out/where.txt
-              for dex in $(unzip -Z1 "$apk" 'classes*.dex'); do
-                if unzip -p "$apk" $dex | grep -a -c 'feature/fingerprint/NewFingerEnrollActivity;' >/dev/null; then
-                  unzip -p "$apk" $dex > out/$dex
-                fi
-              done
-              sudo umount m
-              break
-            fi
+            sudo python3 find.py $p m | tee -a out/where.txt
             sudo umount m
+            rm img/$p.img
           done
-          ls -l out
-          ls out/*.dex
+          sudo chown -R $(id -u) out
+          echo ---; cat out/where.txt
 
       - uses: actions/upload-artifact@v4
         with:
-          name: oos16-jar
+          name: oos16-camera
           path: out/
