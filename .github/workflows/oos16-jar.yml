@@ -33,7 +33,7 @@ jobs:
           [ -n "$ok" ]
           unzip -q donor.zip payload.bin
           rm donor.zip
-          parts="odm vendor system system_ext product my_product my_stock my_region my_heytap my_bigball my_carrier my_company my_engineering my_preload my_manifest"
+          parts="odm vendor system system_ext product my_product my_stock my_region my_heytap my_bigball my_carrier my_engineering my_manifest"
           ./payload-dumper-go -o img -p "$(echo $parts | tr ' ' ,)" payload.bin >/dev/null
           rm payload.bin
 
