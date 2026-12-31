@@ -114,6 +114,11 @@ jobs:
           unzip -q donor.zip payload.bin
           rm donor.zip
           ./payload-dumper-go -o img -p system,system_ext,product,my_product,my_stock,my_manifest,my_region,my_carrier,my_heytap,my_engineering,my_bigball payload.bin
+          # the face HAL needs the vendor camera library, which LineageOS does not ship
+          ./payload-dumper-go -o donor_vendor -p vendor payload.bin
+          fsck.erofs --extract=dv donor_vendor/vendor.img >/dev/null
+          cp -a dv/lib64 donor_lib64
+          rm -rf dv donor_vendor
           rm payload.bin
           ls -l img
           for f in img/system.img img/my_stock.img; do dump.erofs -s $f; done
@@ -555,8 +560,23 @@ jobs:
           curl --retry 10 --retry-delay 5 -fsSL -o fu.zip https://github.com/ashcroft-oss-labs/oplus-faceunlock-aidl/releases/download/v0.1.0/fu-oss-odm-aarch64-v0.1.0.zip
           echo "4e6903638847d48aeeb9ce7a69acd1473040b63f9670ae6b1d5e223e943a5fb3  fu.zip" | sha256sum -c
           unzip -q fu.zip 'odm/*' -d fu
-          for l in libcamera2ndk_vendor.so libmediandk.so; do
-            [ -f mnt/lib64/$l ] || echo "WARNING: /vendor/lib64/$l missing, face camera may fail"
+          # add the vendor camera library and whatever it needs that this vendor lacks
+          llndk="libc.so libm.so libdl.so liblog.so libmediandk.so libnativewindow.so libbinder_ndk.so libsync.so libvndksupport.so libvendorsupport.so libselinux.so libapexsupport.so libandroid_net.so libEGL.so libGLESv2.so libGLESv3.so libvulkan.so"
+          queue=libcamera2ndk_vendor.so
+          seen=" "
+          while [ -n "${queue// /}" ]; do
+            read -r l queue <<< "$queue"
+            case "$seen$llndk " in *" $l "*) continue ;; esac
+            seen="$seen$l "
+            if [ ! -e "mnt/lib64/$l" ]; then
+              [ -f "donor_lib64/$l" ] || { echo "$l is in neither vendor"; exit 1; }
+              sudo cp "donor_lib64/$l" "mnt/lib64/$l"
+              sudo chmod 644 "mnt/lib64/$l"
+              sudo setfattr -n security.selinux -v u:object_r:vendor_file:s0 "mnt/lib64/$l"
+              echo "added from donor: $l"
+            fi
+            deps=$(sudo readelf -d "mnt/lib64/$l" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | tr '\n' ' ')
+            queue="$queue $deps"
           done
           for t in hal_face_default hal_face_default_exec; do
             sudo grep -q "(type $t)" mnt/etc/selinux/vendor_sepolicy.cil || { echo "vendor policy has no $t"; exit 1; }
